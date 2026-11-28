@@ -99,10 +99,10 @@ ditto -c -k --keepParent "$app" "$zip"
 printf 'Built %s\n' "$zip"
 [[ $upload == 1 ]] || exit 0
 
-notes="Signed and notarized build of $version. Download Lanes-$version.zip, unzip it, and move Lanes.app to ~/Applications. Installed copies offer this update from the right-click menu."
+notes="Signed and notarized build of $version. Download Lanes-$version.zip, unzip it, and move Lanes.app to ~/Applications. Installed copies update themselves (or offer it from the right-click menu when automatic updates are off)."
 if gh release view "$version" >/dev/null 2>&1; then
     gh release upload "$version" "$zip" --clobber
 else
     gh release create "$version" "$zip" --verify-tag --title "$version" --notes "$notes" --latest
 fi
-printf 'Published %s; installed apps offer it within a day.\n' "$version"
+printf 'Published %s; installed apps pick it up within a day.\n' "$version"

@@ -1,6 +1,6 @@
 // Lanes for macOS: a menu bar glyph of tiny lanes, one per machine, each as long as the number of CI jobs running
 // there, with the total beside it, and a machine's temperature in red while it runs hot. Click it (or open lanes://toggle) for the charts page that `lanes hub` serves.
-// Right-click for Refresh, Open in Browser, Server Address… and Quit.
+// Right-click for Refresh, Open in Browser, Server Address…, update choices and Quit.
 import Cocoa
 import WebKit
 
@@ -70,6 +70,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     let channel = UpdateChannel(info: Bundle.main.infoDictionary, app: Bundle.main.bundleURL)
     var available: Release?
     var updating = false
+    // A downloaded, checked update waiting for the user to step away or quit Lanes (automatic updates, on by default).
+    var staged: (release: Release, app: URL, folder: URL)?
+    var staging = false
+    var lastStageAttempt: Date?
 
     // Registered before launch finishes, so the lanes:// link that launched the app isn't lost.
     func applicationWillFinishLaunching(_ note: Notification) {
@@ -122,6 +126,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         if channel != nil {
             checkForUpdate(manual: false)
             Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
+            Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.updateTick() }
         }
     }
 
@@ -172,7 +177,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         let perMachine = zip(machines.map(\.name), counts).map { "\($0) \($1)" }.joined(separator: ", ")
         let heat = hot.map { "\n\($0.name) is running hot: \($0.hot!)" }.joined()
         button.toolTip = !reachable ? "Lanes: can't reach \(server.absoluteString)"
-            : "\(running) CI job\(running == 1 ? "" : "s") running\(perMachine.isEmpty ? "" : " (\(perMachine))")\(failed ? "\nA job failed in the last 30 minutes" : "")\(heat)\(available.map { "\nLanes \($0.version.text) is available: right-click to install" } ?? "")"
+            : "\(running) CI job\(running == 1 ? "" : "s") running\(perMachine.isEmpty ? "" : " (\(perMachine))")\(failed ? "\nA job failed in the last 30 minutes" : "")\(heat)\(available.map { updateTip($0) } ?? "")"
+    }
+
+    func updateTip(_ release: Release) -> String {
+        if staged != nil { return "\nLanes \(release.version.text) is downloaded: it installs when you step away or quit Lanes" }
+        if AutoUpdate.isEnabled() { return "\nLanes \(release.version.text) is available: it installs automatically" }
+        return "\nLanes \(release.version.text) is available: right-click to install"
     }
 
     // MARK: clicks
@@ -193,6 +204,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         menu.addItem(withTitle: "Server Address…", action: #selector(askServer), keyEquivalent: ",").target = self
         if channel != nil && available == nil {
             menu.addItem(withTitle: "Check for Updates…", action: #selector(checkNow), keyEquivalent: "").target = self
+        }
+        if channel != nil {
+            let auto = menu.addItem(withTitle: "Install Updates Automatically", action: #selector(toggleAutoUpdate), keyEquivalent: "")
+            auto.target = self
+            auto.state = AutoUpdate.isEnabled() ? .on : .off
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Lanes", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -293,6 +309,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         Task { @MainActor in
             self.available = await Updater.check(channel)
             self.draw()
+            self.stageIfNeeded()
             if manual { self.available == nil ? self.say("Lanes \(channel.current.text) is up to date.") : self.installUpdate() }
         }
     }
@@ -312,21 +329,119 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         item.button?.toolTip = "Updating Lanes…"
         Task { @MainActor in
             defer { self.updating = false }
+            var folder = FileManager.default.temporaryDirectory.appendingPathComponent("lanes-update-\(UUID().uuidString)")
+            do {
+                let app: URL
+                if let staged = self.staged, staged.release == release {
+                    folder = staged.folder
+                    try await Updater.verify(staged.app, channel: channel)
+                    app = staged.app
+                } else {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    app = try await Updater.download(release, channel: channel, into: folder)
+                }
+                try Updater.install(app, over: channel.app)
+                self.staged = nil
+                try? FileManager.default.removeItem(at: folder)
+                await self.relaunch()
+            } catch {
+                try? FileManager.default.removeItem(at: folder)
+                self.staged = nil
+                self.say("Couldn't update Lanes", "\(error)\n\nThe installed copy was not changed.")
+            }
+        }
+    }
+
+    /// LaunchServices starts the new copy on its own, so it outlives this one even under launchd.
+    func relaunch() async {
+        guard let channel else { return }
+        _ = await runCommand("/usr/bin/open", ["-n", channel.app.path], timeout: 30)
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        NSApp.terminate(nil)
+    }
+
+    // MARK: automatic updates
+    // Industry pattern (as in Sparkle): check in the background, download and verify without a word, install when the
+    // user is away or at the next quit. Nothing asks, nothing interrupts. Off with the "Install Updates Automatically"
+    // menu item; then updates come only from "Check for Updates…" / "Update to Lanes X…".
+
+    @objc func toggleAutoUpdate() {
+        let on = !AutoUpdate.isEnabled()
+        AutoUpdate.setEnabled(on)
+        lastStageAttempt = nil
+        if on { stageIfNeeded() } else { discardStaged() }
+        draw()
+    }
+
+    func discardStaged() {
+        if let staged { try? FileManager.default.removeItem(at: staged.folder) }
+        staged = nil
+    }
+
+    func updateTick() {
+        installStagedIfIdle()
+        stageIfNeeded()
+    }
+
+    /// Downloads and checks the available update in the background. A failure is logged and retried in an hour.
+    func stageIfNeeded() {
+        guard let channel, let release = available,
+              AutoUpdate.shouldStage(enabled: AutoUpdate.isEnabled(), haveStaged: staged != nil, busy: staging || updating,
+                                     lastAttempt: lastStageAttempt) else { return }
+        staging = true
+        lastStageAttempt = Date()
+        Task { @MainActor in
+            defer { self.staging = false }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lanes-update-\(UUID().uuidString)")
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 let app = try await Updater.download(release, channel: channel, into: folder)
-                try Updater.install(app, over: channel.app)
-                try? FileManager.default.removeItem(at: folder)
-                // LaunchServices starts the new copy on its own, so it outlives this one even under launchd.
-                _ = await runCommand("/usr/bin/open", ["-n", channel.app.path], timeout: 30)
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                NSApp.terminate(nil)
+                guard AutoUpdate.isEnabled(), self.available == release else {
+                    try? FileManager.default.removeItem(at: folder)
+                    return
+                }
+                self.staged = (release, app, folder)
+                self.draw()
+                self.installStagedIfIdle()
             } catch {
                 try? FileManager.default.removeItem(at: folder)
-                self.say("Couldn't update Lanes", "\(error)\n\nThe installed copy was not changed.")
+                NSLog("Lanes: background update to \(release.version.text) failed: \(error)")
             }
         }
+    }
+
+    /// Installs the staged update and restarts, but only when the panel is closed and the user has been away.
+    func installStagedIfIdle() {
+        guard let channel, let staged, AutoUpdate.isEnabled() else { return }
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        guard AutoUpdate.readyToInstall(panelVisible: panel.isVisible, installing: updating, idleFor: idle) else { return }
+        updating = true
+        Task { @MainActor in
+            defer { self.updating = false }
+            do {
+                try await Updater.verify(staged.app, channel: channel)
+                try Updater.install(staged.app, over: channel.app)
+                self.staged = nil
+                try? FileManager.default.removeItem(at: staged.folder)
+                await self.relaunch()
+            } catch {
+                NSLog("Lanes: background update to \(staged.release.version.text) failed: \(error)")
+                self.discardStaged()
+            }
+        }
+    }
+
+    /// Quitting is the other moment an update may install: no restart, so the next launch is the new version.
+    func applicationWillTerminate(_ note: Notification) {
+        guard let channel, let staged, !updating, AutoUpdate.isEnabled() else { return }
+        let verified = Flag()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            if (try? await Updater.verify(staged.app, channel: channel)) != nil { verified.set() }
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 15) == .success, verified.isSet { try? Updater.install(staged.app, over: channel.app) }
+        try? FileManager.default.removeItem(at: staged.folder)
     }
 
     func say(_ title: String, _ detail: String = "") {
@@ -387,6 +502,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
             </body>
             """, baseURL: nil)
     }
+}
+
+/// A flag set from another thread, read after it has finished.
+final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
 
 let app = NSApplication.shared
