@@ -123,6 +123,39 @@ func runCommand(_ executable: String, _ arguments: [String], timeout: TimeInterv
     }
 }
 
+/// Whether and when a downloaded update installs without being asked. On by default; the user can switch it off.
+enum AutoUpdate {
+    static let defaultsKey = "autoUpdate"
+    /// How long the keyboard and mouse must have been still before a staged update installs and Lanes restarts.
+    static let idleSeconds: TimeInterval = 60
+    /// How long to wait before downloading again after a failed attempt.
+    static let retryAfter: TimeInterval = 3600
+
+    /// On unless the user turned it off, so a copy that never chose is on.
+    static func isEnabled(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: defaultsKey) as? Bool ?? true
+    }
+
+    static func setEnabled(_ on: Bool, _ defaults: UserDefaults = .standard) {
+        defaults.set(on, forKey: defaultsKey)
+    }
+
+    /// A checked update replaces the running copy and restarts only when nothing is in the user's way: the panel is
+    /// closed, no update is mid-install, and the user has been away from the keyboard and mouse for a while.
+    /// Otherwise it waits, and is installed (without a restart) when Lanes quits.
+    static func readyToInstall(panelVisible: Bool, installing: Bool, idleFor: TimeInterval) -> Bool {
+        !panelVisible && !installing && idleFor >= idleSeconds
+    }
+
+    /// Whether to download the available update in the background now: automatic updates are on, nothing is staged or running,
+    /// and the last failed attempt was long enough ago.
+    static func shouldStage(enabled: Bool, haveStaged: Bool, busy: Bool, lastAttempt: Date?, now: Date = Date()) -> Bool {
+        guard enabled, !haveStaged, !busy else { return false }
+        guard let lastAttempt else { return true }
+        return now.timeIntervalSince(lastAttempt) >= retryAfter
+    }
+}
+
 enum Updater {
     static let checkInterval: TimeInterval = 24 * 3600
     static let maxDownload = 100 << 20
@@ -174,6 +207,13 @@ enum Updater {
             throw UpdateError(description: "the downloaded app says it is \(shown), not \(release.version.text)")
         }
 
+        try await verify(app, channel: channel)
+        return app
+    }
+
+    /// Throws unless `app` is signed by this app's developer (same team, Developer ID) and accepted by Gatekeeper as
+    /// notarized. Run on a download and again on a staged copy right before it replaces the installed app.
+    static func verify(_ app: URL, channel: UpdateChannel) async throws {
         let signature = await runCommand("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", "=" + channel.requirement, app.path])
         guard signature.status == 0 else {
             throw UpdateError(description: "the downloaded app is not signed by this app's developer: \(signature.output)")
@@ -182,7 +222,6 @@ enum Updater {
         guard gatekeeper.status == 0, gatekeeper.output.contains("source=Notarized Developer ID") else {
             throw UpdateError(description: "macOS does not accept the downloaded app as notarized: \(gatekeeper.output)")
         }
-        return app
     }
 
     /// Replaces the installed app with the checked one. The running copy keeps running until it quits.

@@ -92,6 +92,11 @@ right-click menu offers **Update to Lanes X.Y.Z…**. It installs the update onl
 same Apple developer team as the running app and macOS accepts it as notarized; otherwise it changes nothing and
 tells you why. **Check for Updates…** asks right away.
 
+Updates install on their own by default, without a prompt and without interrupting you: Lanes downloads and checks the
+new version in the background, then installs it and restarts once the panel is closed and you have been away from the
+keyboard and mouse for a minute, or when you next quit Lanes. To turn that off, right-click the glyph and untick
+**Install Updates Automatically**; the ↑ and **Update to Lanes X.Y.Z…** then work as before.
+
 *Build it yourself (Xcode command line tools):*
 
 ```sh
@@ -113,7 +118,7 @@ python3 lanes/server/lanes demo        # made-up machines and jobs on http://127
 ## Using it
 
 - **Click the glyph** to open the panel. Esc or a click outside closes it.
-- **Right-click** for Refresh, Open in Browser, Server Address…, Check for Updates… (downloaded copies) and Quit.
+- **Right-click** for Refresh, Open in Browser, Server Address…, Check for Updates… and Install Updates Automatically (downloaded copies) and Quit.
 - **`open lanes://toggle`** (or `lanes://show`, `lanes://hide`) opens and closes it from a hotkey tool. A
   click from a custom bar that presses menu bar items through Accessibility, with the macOS menu bar hidden, opens
   the panel under the pointer.

@@ -57,6 +57,33 @@ let channel = UpdateChannel(teamID: "ABCDE12345", bundleID: "io.example.lanes", 
         check(UpdateChannel(info: badTeam, app: app) == nil, "malformed team id has no channel")
         check(UpdateChannel(info: nil, app: app) == nil, "no Info.plist has no channel")
 
+        // automatic updates: on unless the user turned them off
+        let suite = "lanes-update-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        check(AutoUpdate.isEnabled(defaults), "automatic updates are on for a copy that never chose")
+        AutoUpdate.setEnabled(false, defaults)
+        check(!AutoUpdate.isEnabled(defaults), "the off switch turns them off")
+        AutoUpdate.setEnabled(true, defaults)
+        check(AutoUpdate.isEnabled(defaults), "and back on")
+
+        // an update installs and restarts only when nothing is in the user's way
+        let still = AutoUpdate.idleSeconds
+        check(AutoUpdate.readyToInstall(panelVisible: false, installing: false, idleFor: still), "away and the panel closed: install")
+        check(!AutoUpdate.readyToInstall(panelVisible: false, installing: false, idleFor: still - 1), "recent input: wait")
+        check(!AutoUpdate.readyToInstall(panelVisible: true, installing: false, idleFor: 3600), "panel open: wait")
+        check(!AutoUpdate.readyToInstall(panelVisible: false, installing: true, idleFor: 3600), "already installing: wait")
+
+        // when the background download starts
+        let now = Date()
+        check(AutoUpdate.shouldStage(enabled: true, haveStaged: false, busy: false, lastAttempt: nil, now: now), "first try downloads")
+        check(!AutoUpdate.shouldStage(enabled: false, haveStaged: false, busy: false, lastAttempt: nil, now: now), "switched off: no download")
+        check(!AutoUpdate.shouldStage(enabled: true, haveStaged: true, busy: false, lastAttempt: nil, now: now), "already downloaded")
+        check(!AutoUpdate.shouldStage(enabled: true, haveStaged: false, busy: true, lastAttempt: nil, now: now), "download or install running")
+        check(!AutoUpdate.shouldStage(enabled: true, haveStaged: false, busy: false, lastAttempt: now.addingTimeInterval(-60), now: now), "just failed: wait")
+        check(AutoUpdate.shouldStage(enabled: true, haveStaged: false, busy: false,
+                                     lastAttempt: now.addingTimeInterval(-AutoUpdate.retryAfter), now: now), "retry after an hour")
+
         print(failures == 0 ? "all update tests passed" : "\(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
