@@ -410,16 +410,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         }
     }
 
+    func userIsAway(installing: Bool) -> Bool {
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        return AutoUpdate.readyToInstall(panelVisible: panel.isVisible, installing: installing, idleFor: idle)
+    }
+
     /// Installs the staged update and restarts, but only when the panel is closed and the user has been away.
     func installStagedIfIdle() {
         guard let channel, let staged, AutoUpdate.isEnabled() else { return }
-        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-        guard AutoUpdate.readyToInstall(panelVisible: panel.isVisible, installing: updating, idleFor: idle) else { return }
+        guard userIsAway(installing: updating) else { return }
         updating = true
         Task { @MainActor in
             defer { self.updating = false }
             do {
                 try await Updater.verify(staged.app, channel: channel)
+                // Verifying takes seconds; if the user came back meanwhile, keep the update staged for the next quiet moment.
+                guard self.userIsAway(installing: false) else { return }
                 try Updater.install(staged.app, over: channel.app)
                 self.staged = nil
                 try? FileManager.default.removeItem(at: staged.folder)
