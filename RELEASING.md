@@ -27,7 +27,8 @@ copies of Lanes install it by themselves (or offer it from the right-click menu 
 
 1. The "Developer ID Application" certificate is in the login keychain of the releasing Mac. Check it:
    `security find-identity -v -p codesigning` lists `"Developer ID Application: <company> (<TEAM ID>)"`.
-2. These Infisical secrets (prod, path `/`) exist; `release.sh` reads them from its environment:
+2. These secrets exist in Infisical's `product-hereby` project (`/cli` tier). `release.sh` fetches any that are not
+   already in its environment with `secrets get --scope product-hereby`:
 
    | Name | Value |
    | --- | --- |
@@ -40,9 +41,9 @@ copies of Lanes install it by themselves (or offer it from the right-click menu 
 
 1. Merge to `main`, then tag the commit `vX.Y.Z` (three numbers; the app compares them as numbers) and push the tag.
    Check out that tag in a clean clone.
-2. `infisical run --env=prod -- app/release.sh --no-upload` builds, signs (hardened runtime), notarizes, staples,
+2. `app/release.sh --no-upload` builds, signs (hardened runtime), notarizes, staples,
    zips and checks the app, and leaves `app/build/release-out/<tag>/Lanes-<tag>.zip`.
-3. `infisical run --env=prod -- app/release.sh` does the same, then creates the GitHub release for the tag with the zip
+3. `app/release.sh` does the same, then creates the GitHub release for the tag with the zip
    attached and marks it latest. Installed apps pick it up within a day.
 
 Never mark a release as a draft or prerelease and expect it to reach installed apps: the check skips both.
