@@ -1338,8 +1338,9 @@ class Hub:
                                 "machines": [], "history": [], "recent": [], "samples": [],
                                 "queue": None, "pr_summary": prs.summary if prs else None}).encode()
         try:
-            self.samples = json.loads((STATE_DIR / "samples.json").read_text())[-SAMPLES_KEPT:]
-        except (OSError, ValueError):
+            saved = json.loads((STATE_DIR / "samples.json").read_text())
+            self.samples = [p for p in saved if is_number(p["t"])][-SAMPLES_KEPT:]     # 0.5.0 let a machine named t replace the time
+        except (OSError, ValueError, TypeError, KeyError):
             self.samples = []
 
     def read(self, machine: dict) -> dict:
@@ -1494,7 +1495,7 @@ class Hub:
             values = {"load": m.get("load"), "cpu": m.get("cpu"), "gpu": max(gpu) if gpu else None, "temp": m.get("cpuTemp"),
                       "mem": mem}
             values = {k: v for k, v in values.items() if isinstance(v, (int, float))}
-            if values:
+            if values and m["name"] != "t":     # the page reads `t` as the time, so a machine with that name gets no 2-hour lines
                 point[m["name"]] = values
         self.samples = [*self.samples, point][-SAMPLES_KEPT:]
         try:

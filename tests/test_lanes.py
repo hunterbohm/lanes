@@ -530,6 +530,21 @@ class MachineUsage(unittest.TestCase):
         body, _ = self.hub({"cpuTemp": 91, "gpus": [{"name": "g", "busy": 99.0, "temp": 87.0}]})
         self.assertEqual(body["machines"][0].get("hot"), "CPU 91°C, GPU 87°C")
 
+    def test_a_machine_named_t_does_not_replace_the_time(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)), \
+                mock.patch.object(lanes, "SAMPLE_EVERY_S", 0):
+            now = int(time.time())
+            saved = Path(state, "samples.json")
+            saved.write_text(json.dumps([{"t": now - 60, "a": {"cpu": 1.0}}, {"t": {"cpu": 2.0}, "a": {"cpu": 2.0}}]))
+            hub = lanes.Hub({"machines": [{"name": "t"}, {"name": "a"}]})
+            hub.read = lambda m: {"cpu": 3.0}
+            hub.refresh()
+            hub.refresh()
+            samples = json.loads(saved.read_text())
+        self.assertEqual([s["a"]["cpu"] for s in samples], [1.0, 3.0, 3.0])
+        self.assertTrue(all(isinstance(s["t"], int) for s in samples))
+        self.assertEqual(json.loads(hub.body)["machines"][0]["cpu"], 3.0)
+
     def test_below_the_limits_is_not_hot(self):
         body, _ = self.hub({"cpuTemp": 89, "gpus": [{"name": "g", "busy": 1.0, "temp": 84.0}]})
         self.assertIsNone(body["machines"][0].get("hot"))
