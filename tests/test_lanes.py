@@ -803,6 +803,19 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertIn("Keeps focus on autocomplete", summary)
         self.assertEqual(why, "Safari lost focus.")
 
+    def test_summary_keeps_the_underscore_in_a_name(self):
+        self.assertEqual(lanes.extract_pr_summary("## Summary\n- Rename `user_id` to _exactly_ `account_id` in __all__ files\n")[0],
+                         "Rename user_id to exactly account_id in all files")
+
+    def test_summary_joins_a_sentence_wrapped_over_lines(self):
+        for body, summary in (
+                ("## Summary\nKeeps the focus on the\nsuggestion list.\n\nAlso\nfaster.\n\nMore.\n", "Keeps the focus on the suggestion list. · Also faster."),
+                ("## Summary\n- Keeps the focus on\n  the list\n- Adds tests\n1. More\n", "Keeps the focus on the list · Adds tests"),
+                ("## Summary\n| a | b |\n|---|---|\n| 1 | 2 |\nAfter\n---\n> quoted\n> twice\n", "After · > quoted"),
+                ("Keeps the focus\non the\nlist.\n", "Keeps the focus on the list.")):
+            with self.subTest(body):
+                self.assertEqual(lanes.extract_pr_summary(body)[0], summary)
+
     def test_extract_pr_media_finds_videos_images_and_attachments(self):
         extract_pr_media = self.need("extract_pr_media")
         body = (
@@ -937,6 +950,8 @@ class PullRequestsAndMedia(unittest.TestCase):
         """One pass of the poller with these answers from GitHub, one per page, and what the hub then serves."""
         poller._token, poller._token_at = "tok", time.time() + 86400
         answers = [io.BytesIO(json.dumps(s).encode()) if isinstance(s, dict) else s for s in said]
+        for answer in answers:
+            answer.headers = {}
         for answer in answers:
             answer.headers = {}
         for answer in answers:

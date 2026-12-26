@@ -818,9 +818,24 @@ def _clean_markdown_line(text: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"https?://\S+", "", s)
-    s = re.sub(r"[`*_~]+", "", s)
+    s = re.sub(r"[`*~]+|(?<!\w)_+|_+(?!\w)", "", s)      # _emphasis_, but not the one in user_id
     s = re.sub(r"\s+", " ", s).strip(" -*•\t\r\n")
     return s
+
+
+def _paragraphs(lines: list[str]) -> list[str]:
+    """Paragraphs and list items as one line each: a sentence can be wrapped over several. Tables, rules and quotes stay
+    line by line."""
+    items: list[str] = []
+    wrapped = False
+    for line in map(str.strip, lines):
+        alone = set(line) <= set("-:| ") or line.startswith(("|", ">"))
+        if wrapped and not alone and not re.match(r"([-*+•]|\d+[.)])\s", line):
+            items[-1] += " " + line
+        else:
+            items.append(line)
+        wrapped = not alone
+    return items
 
 
 def extract_pr_summary(body: str) -> tuple[str, str]:
@@ -842,7 +857,7 @@ def extract_pr_summary(body: str) -> tuple[str, str]:
     def pick_text(keys: tuple[str, ...]) -> str:
         for name, lines in sections.items():
             if any(k in name for k in keys):
-                items = [_clean_markdown_line(ln) for ln in lines]
+                items = [_clean_markdown_line(ln) for ln in _paragraphs(lines)]
                 items = [ln for ln in items if ln and not ln.startswith("|") and not set(ln) <= {"-", ":", "|", " "}]
                 if items:
                     joined = " · ".join(items[:2])
@@ -852,7 +867,7 @@ def extract_pr_summary(body: str) -> tuple[str, str]:
     summary = pick_text(("what changed", "summary", "changes", "overview", "what this does"))
     why = pick_text(("why", "motivation", "problem", "context", "background"))
     if not summary:
-        intro = [_clean_markdown_line(ln) for ln in sections.get("_intro", [])]
+        intro = [_clean_markdown_line(ln) for ln in _paragraphs(sections.get("_intro", []))]
         intro = [ln for ln in intro if ln and not ln.startswith("|") and not set(ln) <= {"-", ":", "|", " "}]
         if intro:
             joined = " ".join(intro[:2])
