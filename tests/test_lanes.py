@@ -830,6 +830,15 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertEqual([i["kind"] for i in items], ["video", "video", "image"])
         self.assertTrue(all(i["src"].startswith("/media?url=") for i in items))
 
+    def test_a_long_description_is_read_once(self):
+        for mark in ("<!--", "[", "![", "[a](", "![a](https://", "<", "<img ", "<video ", "_", "a\n"):
+            body = "a" + mark * (65000 // len(mark))
+            with self.subTest(mark):
+                started = time.process_time()
+                lanes.extract_pr_summary(body)
+                lanes.extract_pr_media(body, [], ["alice"])
+                self.assertLess(time.process_time() - started, 1)
+
     def test_summarize_ci_checks_counts_and_prioritizes_failures(self):
         summarize_ci_checks = self.need("summarize_ci_checks")
         rollup = {

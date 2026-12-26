@@ -812,8 +812,17 @@ def sanitize_media_content_type(content_type: str | None) -> str:
     return ct
 
 
+def _without(text: str, start: str, end: str) -> str:
+    """`text` without its `start`...`end` parts, in one pass: a pattern rereads the rest for every `start` left open."""
+    kept, at = [], 0
+    while (a := text.find(start, at)) >= 0 and (b := text.find(end, a + len(start))) >= 0:
+        kept.append(text[at:a])
+        at = b + len(end)
+    return "".join(kept) + text[at:]
+
+
 def _clean_markdown_line(text: str) -> str:
-    s = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    s = text[:2000]      # 240 characters are shown at most
     s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", "", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"<[^>]+>", " ", s)
@@ -842,12 +851,11 @@ def extract_pr_summary(body: str) -> tuple[str, str]:
     """Pull a concise plain-English (summary, why) from a PR description."""
     if not isinstance(body, str) or not body.strip():
         return "", ""
-    cleaned = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-    cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.S)
+    cleaned = _without(_without(body, "<!--", "-->"), "```", "```")
     sections: dict[str, list[str]] = {"_intro": []}
     current = "_intro"
     for line in cleaned.splitlines():
-        heading = re.match(r"^\s*#{1,4}\s+(.+?)\s*$", line)
+        heading = re.match(r"\s*#{1,4}\s+(.+)", line)
         if heading:
             current = heading.group(1).strip().lower()
             sections.setdefault(current, [])
@@ -943,17 +951,18 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
     for source, text in chunks:
         if not text:
             continue
-        for m in re.finditer(r"<(?:video|source)\b[^>]*?\bsrc=[\"']([^\"']+)[\"']", text, re.I):
+        # Each pattern stops at the next opening mark, so a long text with many left open is still read once.
+        for m in re.finditer(r"<(?:video|source)\b[^<>]*?\bsrc=[\"']([^\"']+)[\"']", text, re.I):
             add(m.group(1), "video", "", source)
-        for m in re.finditer(r"<img\b([^>]+)>", text, re.I):
+        for m in re.finditer(r"<img\b((?:[^<>]|<(?!img\b))+)>", text, re.I):
             attrs = m.group(1)
             src_m = re.search(r"\bsrc=[\"']([^\"']+)[\"']", attrs, re.I)
             alt_m = re.search(r"\balt=[\"']([^\"']*)[\"']", attrs, re.I)
             if src_m:
                 add(src_m.group(1), "image", alt_m.group(1) if alt_m else "", source)
-        for m in re.finditer(r"!\[([^\]]*)\]\((https://[^)\s]+)\)", text):
+        for m in re.finditer(r"!\[([^\[\]]*)\]\((https://[^()\s]+)\)", text):
             add(m.group(2), _ext_kind(m.group(2)) or "image", m.group(1), source)
-        for m in re.finditer(r"(?<!!)\[([^\]]+)\]\((https://[^)\s]+)\)", text):
+        for m in re.finditer(r"(?<!!)\[([^\[\]]+)\]\((https://[^()\s]+)\)", text):
             add(m.group(2), _ext_kind(m.group(2)), m.group(1), source)
         for m in re.finditer(r"https://[^\s\"'<>)\]]+", text):
             url = m.group(0)
