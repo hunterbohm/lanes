@@ -61,6 +61,7 @@ PR_QUIET_S = 600                # and while no page shows the list
 PR_LOOKING_S = 60               # an open page asks for it every 30 seconds
 PROBES_AT_ONCE = 16
 PROBE_AGAIN_S = 600             # an attachment GitHub doesn't find (deleted, or not ours to read) is asked about again after this
+MEDIA_ASKED = 40                # attachments of one pull request that GitHub is asked about
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
 MEDIA_CHUNK_BYTES = 65536
 SAMPLE_EVERY_S = 30              # CPU, GPU and heat samples for the sparklines, kept 2 hours
@@ -149,7 +150,7 @@ def running_job(events: list) -> tuple:
 
 def run(args: list, timeout: float = 20, failed: str | None = "") -> str:
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
         return failed
 
@@ -313,8 +314,20 @@ def entries(said: dict, key: str) -> list:
     return [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
 
 
+def several(value) -> list:
+    """A list from a config file. `owners = "acme"` means one owner, not the letters a, c, m and e."""
+    return [value] if isinstance(value, str) else value if isinstance(value, list) else []
+
+
 def is_number(value) -> bool:
-    return isinstance(value, (int, float)) and abs(value) < 1e15       # and not NaN: that is never less
+    return type(value) in (int, float) and abs(value) < 1e15       # and not NaN: that is never less
+
+
+def readable(job: dict) -> dict:
+    """A job without a `state`, `result` or `finished` of the wrong kind: with one of those anywhere in the answer, the
+    menu bar app can't read any of it."""
+    return {k: v for k, v in job.items()
+            if (is_number(v) if k == "finished" else isinstance(v, str) or k not in ("state", "result"))}
 
 
 def mem_total_gib() -> float | None:
@@ -532,7 +545,7 @@ def agent() -> dict:
     snap = {"version": VERSION, "time": int(now), "host": socket.gethostname(), "cores": os.cpu_count(),
             "load": round(os.getloadavg()[0], 1), "memFreeGiB": mem_free_gib(), "memGiB": mem_total_gib(), **usage(), "jobs": jobs,
             "recent": recent, "machines": [], "errors": []}
-    for command in config.get("sources", []):
+    for command in several(config.get("sources")):
         try:
             extra = run_source(command)
         except (subprocess.TimeoutExpired, ValueError, OSError) as error:
@@ -830,7 +843,7 @@ def _clean_markdown_line(text: str) -> str:
     s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", "", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"<[^>]+>", " ", s)
-    s = re.sub(r"https?://\S+", "", s)
+    s = html.unescape(re.sub(r"https?://\S+", "", s))
     s = re.sub(r"[`*~]+|(?<!\w)_+|_+(?!\w)", "", s)      # _emphasis_, but not the one in user_id
     s = re.sub(r"\s+", " ", s).strip(" -*•\t\r\n")
     return s
@@ -929,6 +942,7 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
     """Extract allowlisted proof videos and images from a PR body and its comments."""
     found: dict[str, dict] = {}
     order: list[str] = []
+    asked: set[str] = set()
 
     def add(raw_url: str, hint_kind: str | None, label: str, source: str) -> None:
         cleaned_url = html.unescape(raw_url.strip().rstrip(".,;"))
@@ -941,18 +955,20 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
             return
         kind = ext or hint_kind
         if kind is None and is_attachment:
+            if norm not in asked and len(asked) == MEDIA_ASKED:
+                return
+            asked.add(norm)
             kind = probe_kind(norm) if probe_kind else None
             if kind is None and norm in found:      # GitHub didn't say: keep what the description says, such as ![an image]
                 kind = found[norm]["kind"]
         if kind not in ("video", "image"):
             kind = "video" if is_attachment else "image"
-        nice_label = label.strip()[:60] if label and label.strip() else _label_from_url(
-            norm, "Proof video" if kind == "video" else "Screenshot"
-        )
+        label = html.unescape(label).strip()
+        nice_label = label[:60] or _label_from_url(norm, "Proof video" if kind == "video" else "Screenshot")
         if norm in found:
             if found[norm]["kind"] != "video" and kind == "video":
                 found[norm]["kind"] = "video"
-            if label and label.strip() and found[norm]["label"] in ("Proof video", "Screenshot"):
+            if label and found[norm]["label"] in ("Proof video", "Screenshot"):
                 found[norm]["label"] = nice_label
             return
         order.append(norm)
@@ -1112,8 +1128,8 @@ class PullRequestPoller:
     """Background GitHub GraphQL poller for open PRs + SSRF-safe media proxy for private proof videos/images."""
 
     def __init__(self, config: dict) -> None:
-        self.owners = [str(o).strip() for o in config.get("owners") or [] if isinstance(o, str) and o.strip()]
-        self.exclude_repos = [str(p).strip().lower() for p in config.get("exclude_repos") or [] if isinstance(p, str) and p.strip()]
+        self.owners = [str(o).strip() for o in several(config.get("owners")) if isinstance(o, str) and o.strip()]
+        self.exclude_repos = [str(p).strip().lower() for p in several(config.get("exclude_repos")) if isinstance(p, str) and p.strip()]
         self.refresh_s = max(15, int(config.get("refresh_s") or PR_REFRESH_DEFAULT_S))
         self.max_prs = max(1, min(200, int(config.get("max_prs") or 120)))
         self.page_size = max(10, min(50, int(config.get("page_size") or 40)))
@@ -1301,7 +1317,7 @@ class PullRequestPoller:
         body = str(node.get("body") or "")
         comments = ((node.get("comments") or {}).get("nodes")) or []
         summary, why = extract_pr_summary(body)
-        media = extract_pr_media(body, comments, self.owners, probe_kind=self.probe_media_kind)
+        media = extract_pr_media(body, comments, self.owners, probe_kind=self._kind_cache.get)       # probe_new_media asked
         commits = ((node.get("commits") or {}).get("nodes")) or []
         rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup")) if commits and isinstance(commits[0], dict) else None
         ci = summarize_ci_checks(rollup)
@@ -1609,9 +1625,9 @@ class Hub:
             for job in entries(snap, "jobs"):
                 target = str(job.get("machine") or m["name"])
                 since = job.get("since")
-                machine(target)["jobs"].append({**job, "machine": target, "url": web_url(job.get("url")),
+                machine(target)["jobs"].append({**readable(job), "machine": target, "url": web_url(job.get("url")),
                                                 "since": since if is_number(since) else None})
-            history += [{**r, "machine": str(r.get("machine") or m["name"]), "url": web_url(r.get("url")),
+            history += [{**readable(r), "machine": str(r.get("machine") or m["name"]), "url": web_url(r.get("url")),
                          "started": r.get("started") if is_number(r.get("started")) else None}
                         for r in entries(snap, "recent") if is_number(r.get("finished"))]
             for extra in entries(snap, "machines"):
@@ -1622,8 +1638,8 @@ class Hub:
             if machine.get("gpus"):
                 machine["gpus"] = entries(machine, "gpus")
             machine["jobs"].sort(key=lambda j: j["since"] or 0)
-            hot = heat(machine)
-            if hot:
+            hot = heat(machine) or machine.pop("hot", None)
+            if isinstance(hot, str):
                 machine["hot"] = hot
         self.sample(now, machines)
         jobs = [j for m in machines for j in m["jobs"]]
@@ -1825,7 +1841,7 @@ def hub(path: str | None) -> None:
         lambda: lanes.body,
         config.get("listen", "127.0.0.1"),
         int(config.get("port", 8792)),
-        config.get("hosts", []),
+        several(config.get("hosts")),
         prs_source=prs.listed if prs else None,
         media_handler=media_handler if prs else None,
     )
