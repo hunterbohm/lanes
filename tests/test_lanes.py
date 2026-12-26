@@ -943,6 +943,8 @@ class PullRequestsAndMedia(unittest.TestCase):
             answer.headers = {}
         for answer in answers:
             answer.headers = {}
+        for answer in answers:
+            answer.headers = {}
         with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
                 mock.patch.object(lanes.time, "time", return_value=at or time.time()):
             poller.refresh()
@@ -988,6 +990,21 @@ class PullRequestsAndMedia(unittest.TestCase):
             with mock.patch.object(poller, "_query_owner", return_value=[]) as query:
                 poller.refresh()
             self.assertEqual(query.call_args.args[1], fetched)
+
+    def test_a_malformed_link_is_skipped(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        for link in ("https://[your-domain]/logo.png", "https://github.com:port/a/b.png", "https://github.com:99999/a/b.png"):
+            with self.subTest(link):
+                said = f"{link} ![logo]({link}) [logo]({link}) <img src='{link}'> https://github.com/alice/app/raw/main/ok.png"
+                prs = self.poll(poller, self.answer(self.pr(1), self.pr(2, said), self.pr(3, comments={"nodes": [{"body": said}]})))["prs"]
+                self.assertEqual([(pr["number"], [m["label"] for m in pr["media"]]) for pr in prs], [(3, ["ok"]), (2, ["ok"]), (1, [])])
+
+    def test_a_pr_that_cannot_be_read_does_not_drop_the_others(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        for odd in ({"commits": {"nodes": [{"commit": 5}]}}, {"comments": 5}):
+            with self.subTest(odd):
+                body = self.poll(poller, self.answer(self.pr(1), self.pr(2, **odd), self.pr(3)))
+                self.assertEqual(([pr["number"] for pr in body["prs"]], body["error"]), ([3, 1], "alice/app#2: AttributeError"))
 
     def poller_with(self, links, open_media):
         body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)

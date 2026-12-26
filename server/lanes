@@ -770,10 +770,14 @@ def is_allowed_media_url(url: str, owners: list[str]) -> str | None:
     raw = url.strip()
     if not raw:
         return None
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:      # not an address, such as https://[your-domain]/logo.png
+        return None
     if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
         return None
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         return None
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
@@ -870,7 +874,10 @@ def _label_from_url(url: str, fallback: str) -> str:
 
 
 def _ext_kind(url: str) -> str | None:
-    lower = urllib.parse.urlsplit(url).path.lower()
+    try:
+        lower = urllib.parse.urlsplit(url).path.lower()
+    except ValueError:
+        return None
     if lower.endswith(VIDEO_EXTS):
         return "video"
     if lower.endswith(IMAGE_EXTS):
@@ -1164,8 +1171,11 @@ class PullRequestPoller:
         image nor video, and asking takes two requests: in turn, a hub's first 100 PRs took a minute to appear."""
         links: dict[str, None] = {}
         for node in nodes:
-            extract_pr_media(str(node.get("body") or ""), ((node.get("comments") or {}).get("nodes")) or [], self.owners,
-                             probe_kind=lambda url: links.setdefault(url) or "video")
+            try:
+                extract_pr_media(str(node.get("body") or ""), ((node.get("comments") or {}).get("nodes")) or [], self.owners,
+                                 probe_kind=lambda url: links.setdefault(url) or "video")
+            except Exception:       # read_prs says which one and why
+                pass
         todo = iter(list(links))
 
         def probe() -> None:
@@ -1275,6 +1285,18 @@ class PullRequestPoller:
             "has_video": any(m["kind"] == "video" for m in media),
         }
 
+    def read_prs(self, nodes: list[dict], errors: list[str]) -> list[dict]:
+        """The pull requests GitHub sent. One that can't be read becomes an error and doesn't take the others along."""
+        prs = []
+        for node in nodes:
+            try:
+                prs.append(self.normalize_pr(node))
+            except Exception as err:
+                pr = f"{node['repository']['nameWithOwner']}#{node['number']}"
+                errors.append(f"{pr}: {type(err).__name__}")
+                print(f"pr {pr} left out: {err!r}", file=sys.stderr, flush=True)
+        return prs
+
     def _is_excluded_repo(self, repo: str) -> bool:
         low = repo.lower()
         short = low.split("/", 1)[-1]
@@ -1299,7 +1321,7 @@ class PullRequestPoller:
                 nodes = [node for node in self._query_owner(owner, per_owner, token)
                          if not self._is_excluded_repo(node["repository"]["nameWithOwner"])]
                 self.probe_new_media(nodes)
-                self._owner_cache[owner] = [self.normalize_pr(node) for node in nodes]
+                self._owner_cache[owner] = self.read_prs(nodes, errors)
                 self._good_at[owner] = now
             except urllib.error.HTTPError as err:
                 if err.code == 401:
