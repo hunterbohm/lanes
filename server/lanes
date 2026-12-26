@@ -50,6 +50,7 @@ PAGE_PLACES = (Path(__file__).resolve().parent / "lanes.html", Path.home() / ".l
 RECENT_S = 6 * 3600              # finished jobs are kept this long
 REFRESH_S = 5
 SLOW_S = 2                       # a pass waits this long for every machine; one that takes longer joins when it answers
+STUCK_S = 60                     # a read still going after this shows as an error, not as the machine's last good reading
 LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
@@ -1325,7 +1326,7 @@ class Hub:
         self.prs = prs
         self.listed_at = 0.0
         self.asked_at = 0.0
-        self.readers: dict = {}             # name -> the thread reading it (None: the queue)
+        self.readers: dict = {}             # name -> the thread reading it (None: the queue), and when it started
         self.answered = threading.Event()   # one of them just finished
         self.snaps: dict = {}
         self.plain: set = set()             # machines whose packed answer didn't arrive whole
@@ -1392,17 +1393,22 @@ class Hub:
         the others don't wait for it. Until it answers it keeps its last reading and isn't asked again."""
         now = self.asked_at = time.time()
         self.list_machines(now)
+        for name in self.snaps.keys() - {m["name"] for m in self.machines}:
+            self.snaps.pop(name, None)      # a machine taken off the list; back on it, its old reading must not show
         for m in self.machines:
             self.ask(m["name"], lambda m=m: self.snaps.__setitem__(m["name"], self.read(m)))
         if self.queue_client is not None:
             self.ask(None, lambda: setattr(self, "queue_snap", self.queue_client.fetch(now)))
         deadline = time.monotonic() + SLOW_S
-        for thread in self.readers.values():
+        for thread, _ in self.readers.values():
             thread.join(max(0, deadline - time.monotonic()))
         self.publish()
 
     def ask(self, name: str | None, read) -> None:
-        if name in self.readers and self.readers[name].is_alive():
+        thread, since = self.readers.get(name, (None, 0))
+        if thread and thread.is_alive():
+            if name and time.monotonic() - since > STUCK_S:     # such as a hung GPU driver on the hub's own machine
+                self.snaps[name] = {"error": f"no answer in {STUCK_S} seconds"}
             return
 
         def reader() -> None:
@@ -1410,8 +1416,9 @@ class Hub:
                 read()
             finally:
                 self.answered.set()
-        self.readers[name] = threading.Thread(target=reader, daemon=True)
-        self.readers[name].start()
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        self.readers[name] = thread, time.monotonic()
 
     def publish(self) -> None:
         """Merge every machine's last reading into the body the server hands out."""

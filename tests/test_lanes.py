@@ -377,6 +377,29 @@ class SlowMachine(unittest.TestCase):
         self.assertTrue(seen["asleep"]["ok"])
         self.assertEqual(self.asked.count("ok"), 1)
 
+    def test_a_read_that_never_ends_stops_showing_the_last_reading(self):
+        self.wake.set()
+        self.assertTrue(self.pass_once()["asleep"]["ok"])
+        self.wake.clear()
+        self.assertTrue(self.pass_once()["asleep"]["ok"])
+        later = time.monotonic() + 61
+        with mock.patch.object(lanes.time, "monotonic", return_value=later):
+            seen = self.pass_once()
+        self.assertEqual((seen["asleep"]["ok"], seen["ok"]["ok"]), (False, True))
+        self.wake.set()
+        self.hub.pause(0.2)
+        self.assertTrue(self.pass_once()["asleep"]["ok"])
+
+    def test_a_machine_added_back_does_not_show_its_old_reading(self):
+        self.wake.set()
+        both = self.hub.machines
+        self.pass_once()
+        self.hub.machines = both[:1]
+        self.pass_once()
+        self.wake.clear()
+        self.hub.machines = both
+        self.assertEqual(self.pass_once()["asleep"]["error"], "not checked yet")
+
 
 class Server(unittest.TestCase):
     def test_host_header_must_be_expected(self):
