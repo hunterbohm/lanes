@@ -299,6 +299,8 @@ def run_source(command: str) -> dict:
         extra = None
     if not isinstance(extra, dict):     # its own error text stays out of this: everyone who sees the page would read it
         raise ValueError({0: "it printed no JSON object", 127: "command not found"}.get(proc.returncode, f"exit status {proc.returncode}"))
+    if proc.returncode:                 # it printed a list and then failed: show both
+        extra.setdefault("error", f"exit status {proc.returncode}")
     return extra
 
 

@@ -251,6 +251,12 @@ class Sources(unittest.TestCase):
             with self.subTest(command=command), mock.patch.object(lanes, "SOURCE_S", 0.1 if "sleep" in command else 30):
                 self.assertEqual(self.agent(commands=[command])["errors"], [f"source {command!r} failed: {why}"])
 
+    def test_a_source_that_prints_its_jobs_and_then_fails_shows_both(self):
+        for said, why in (('{"jobs": [{"job": "a"}]}', "exit status 3"), ('{"jobs": [{"job": "a"}], "error": "half of it"}', "half of it")):
+            command = f"echo '{said}'; exit 3"
+            snap = self.agent(commands=[command])
+            self.assertEqual((snap["jobs"], snap["errors"]), ([{"job": "a"}], [f"source {command!r} failed: {why}"]))
+
     def test_a_named_hub_file_that_is_missing_stops_the_hub(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "CONFIG_DIR", Path(folder)), \
                 mock.patch.object(lanes, "Hub", side_effect=RuntimeError("it started")):
