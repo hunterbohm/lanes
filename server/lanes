@@ -1075,12 +1075,13 @@ class PullRequestPoller:
         self._kind_cache: dict[str, str] = {}
         self._refused: dict[str, float] = {}        # attachment -> when to ask about it again
         self._owner_cache: dict[str, list[dict]] = {}
+        self._good_at: dict[str, int] = {}          # owner -> when its list was last read
         self.summary: dict | None = (
-            {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": int(time.time()), "error": None}
+            {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": None}
             if self.owners else None
         )
         self.body = json.dumps({
-            "configured": bool(self.owners), "ok": True, "error": None, "updated": int(time.time()),
+            "configured": bool(self.owners), "ok": True, "error": None, "updated": 0,       # 0: never read
             "owners": self.owners, "total": 0, "repos": [], "prs": [],
         }).encode()
 
@@ -1286,8 +1287,8 @@ class PullRequestPoller:
         token = self.get_token()
         if not token:
             err = "GitHub token unavailable (check `gh auth status` or `token_env`)"
-            self.summary = {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": now, "error": err}
-            self.body = json.dumps({"configured": True, "ok": False, "error": err, "updated": now,
+            self.summary = {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": err}
+            self.body = json.dumps({"configured": True, "ok": False, "error": err, "updated": 0,
                                     "owners": self.owners, "total": 0, "repos": [], "prs": []}).encode()
             return
         per_owner = min(120, max(40, self.max_prs))
@@ -1299,6 +1300,7 @@ class PullRequestPoller:
                          if not self._is_excluded_repo(node["repository"]["nameWithOwner"])]
                 self.probe_new_media(nodes)
                 self._owner_cache[owner] = [self.normalize_pr(node) for node in nodes]
+                self._good_at[owner] = now
             except urllib.error.HTTPError as err:
                 if err.code == 401:
                     token = self.get_token(force=True)
@@ -1324,21 +1326,22 @@ class PullRequestPoller:
             if pr["merge_ready"]:
                 r["merge_ready"] += 1
         repos = sorted(by_repo.values(), key=lambda r: (-r["count"], r["name"].lower()))
-        err_msg = "; ".join(errors) if errors and not prs else None
+        err_msg = "; ".join(errors) or None
+        updated = min(self._good_at.values(), default=0)        # an owner that failed still shows its last list, so say how old
         self.summary = {
             "open": len(prs),
             "repos": len(repos),
             "with_proof": sum(1 for p in prs if p["has_proof"]),
             "failing": sum(1 for p in prs if p["ci"]["state"] == "failing"),
             "merge_ready": sum(1 for p in prs if p["merge_ready"]),
-            "updated": now,
+            "updated": updated,
             "error": err_msg,
         }
         self.body = json.dumps({
             "configured": True,
             "ok": err_msg is None,
             "error": err_msg,
-            "updated": now,
+            "updated": updated,
             "owners": self.owners,
             "total": len(prs),
             "repos": repos,
