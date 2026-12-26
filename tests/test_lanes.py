@@ -1043,9 +1043,9 @@ class PullRequestsAndMedia(unittest.TestCase):
             self.assertTrue(polls.acquire(timeout=5))
             self.assertFalse(polls.acquire(timeout=0.1), "it asked again with nobody looking")
             self.assertEqual(poller.listed(), poller.body)
-            self.assertTrue(polls.acquire(timeout=5), "a page asked, and it still waited")
+            for _ in range(3):
+                self.assertTrue(polls.acquire(timeout=5), "a page shows the list, and it still waited")
             poller.refresh = mock.Mock(side_effect=SystemExit)      # ends the thread
-            poller.listed()
 
     def test_bots_are_the_authors_github_calls_bots(self):
         self.assertIn("author { __typename login }", lanes.PR_GRAPHQL_QUERY)

@@ -1793,6 +1793,7 @@
   }
 
   async function refreshPrs(manual) {
+    if (document.hidden) return;       // a tab behind others can wait: every request has the hub ask GitHub more often
     let data;
     ui.refresh.classList.add('busy');
     try {
@@ -2264,9 +2265,8 @@
     if (hashTab()) { tabChosen = true; showTab(hashTab()); }
     addEventListener('hashchange', () => { const t = hashTab(); if (t && t !== tab) { tabChosen = true; showTab(t); render(); } });
     refreshPrs();
-    // In a tab behind others the list can wait: every request has the hub ask GitHub more often.
-    setInterval(() => { if (!document.hidden) refreshPrs(); }, 30000);
-    addEventListener('visibilitychange', () => { if (!document.hidden) refreshPrs(); });
+    setInterval(refreshPrs, 30000);
+    addEventListener('visibilitychange', () => refreshPrs());
     setInterval(tickTimes, 15000);
   }
   refresh();
