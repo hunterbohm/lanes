@@ -67,19 +67,20 @@ class SystemdJournal(unittest.TestCase):
     def setUp(self):
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
-        for name, value in (("STATE_DIR", Path(state.name)), ("run", self.run_command)):
-            patcher = mock.patch.object(lanes, name, value)
+        for owner, name, value in ((lanes, "STATE_DIR", Path(state.name)), (lanes, "run", self.run_command), (sys, "platform", "linux")):
+            patcher = mock.patch.object(owner, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.journal = []            # (unit, message) in the order they were logged
         self.units = [f"actions.runner.o-r.{n}.service" for n in "ab"]
         self.calls = []
+        self.processes = ""
         self.busy = False
 
     def run_command(self, args, timeout=20, failed=""):
         self.calls.append(args)
         if args[0] == "ps":
-            return ""
+            return self.processes
         if args[:2] == ["systemctl", "list-units"]:
             return "".join(f"{unit} loaded active running x\n" for unit in self.units)
         if args[:2] == ["systemctl", "show"]:
@@ -120,6 +121,20 @@ class SystemdJournal(unittest.TestCase):
         self.say(0, 50, "Job lint completed with result: Succeeded")
         self.assertEqual(self.read(10), ([(a, "build", "success", 100), (a, "lint", "success", 50), (b, "test", "failure", 200)], 0))
         self.assertEqual(sum(call[:2] == ["systemctl", "show"] for call in self.calls), 1)
+
+    def test_processes_are_listed_only_when_a_log_says_a_job_runs(self):
+        def running(later):
+            self.calls.clear()
+            with mock.patch.object(lanes.time, "time", return_value=self.NOW + later):
+                jobs, _ = lanes.runner_services(self.NOW + later)
+            return [(j["label"], j["job"]) for j in jobs], sum(call[0] == "ps" for call in self.calls)
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.assertEqual(running(0), ([], 0))
+        self.say(0, 400, "Running job: test")
+        self.say(1, 300, "Running job: lint")                      # and then its runner crashed
+        self.processes = f"bash\n/srv/{self.units[0]}/bin/Runner.Worker spawnclient\n"
+        self.assertEqual(running(5), ([("o-r.a", "test")], 1))
 
     def test_it_starts_over_for_a_new_runner_and_every_hour(self):
         self.read()
@@ -623,19 +638,21 @@ class MachineUsage(unittest.TestCase):
         hz = os.sysconf("SC_CLK_TCK")
         first = (0, 0, 100.0, {"20": [0, 10]})
         later = (500, 1000, 101.0, {"20": [hz, 10]})
+        comm = Path(state.name, "comm")
+        comm.write_bytes(b"gvisor_\xffsentry\n")         # a name can hold any bytes
 
         def fake(*a):
             if "cmdline" in str(a[0]):
                 return mock.Mock(read_bytes=lambda: b"")
             if str(a[0]).endswith("/comm"):
-                return mock.Mock(read_text=lambda: "gvisor_sentry\n")
+                return comm
             return Path(*a)
         with mock.patch.object(lanes, "STATE_DIR", Path(state.name)), \
                 mock.patch.object(lanes, "linux_ticks", side_effect=[first, later]), \
                 mock.patch.object(lanes.time, "sleep"), \
                 mock.patch.object(lanes, "Path", side_effect=fake):
             _, top = lanes.usage_linux()
-        self.assertEqual(top[0]["name"], "gvisor_sentry")
+        self.assertEqual(top[0]["name"], "gvisor_\ufffdsentry")
 
     def test_cpu_share_since_the_last_reading(self):
         if not hasattr(lanes, "usage_linux"):

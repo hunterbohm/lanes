@@ -253,7 +253,8 @@ def launchd_runners() -> list:
 def runner_services(now: float) -> tuple:
     """Jobs from GitHub runners installed as services."""
     found = launchd_runners() if sys.platform == "darwin" else systemd_runners(now)
-    workers = [line for line in run(["ps", "axww", "-o", "command="]).splitlines() if "Runner.Worker" in line]
+    # Only when a log ends on 'Running job': listing every process is the dearest part of this.
+    workers = functools.cache(lambda: [line for line in run(["ps", "axww", "-o", "command="]).splitlines() if "Runner.Worker" in line])
     jobs, recent = [], []
     for service, folder, lines in found:
         try:
@@ -266,7 +267,7 @@ def runner_services(now: float) -> tuple:
         events = runner_events(lines)
         job, since = running_job(events)
         # The log can end on 'Running job' after a crash; a job runs only while the runner has a Worker process.
-        if job and any(f"{folder.rstrip('/')}/" in worker for worker in workers):
+        if job and any(f"{folder.rstrip('/')}/" in worker for worker in workers()):
             jobs.append({"repo": owner_repo, "job": job, "state": "running", "since": since, "label": name, "url": link})
         recent += [{"repo": owner_repo, "job": j, "result": r, "started": s, "finished": e, "label": name, "url": link}
                    for s, e, j, r in finished_jobs(events) if now - e < RECENT_S]
@@ -377,8 +378,9 @@ def linux_ticks() -> tuple:
         if not entry.name.isdigit():
             continue
         try:
-            stat = Path(entry.path, "stat").read_text()
-            rest = stat[stat.rindex(")") + 2:].split()                  # the name in () may hold spaces
+            with open(f"/proc/{entry.name}/stat", "rb", 0) as file:     # Path.read_text takes twice as long
+                stat = file.read()
+            rest = stat[stat.rindex(b")") + 2:].split()                 # the name in () may hold spaces
             procs[entry.name] = [int(rest[11]) + int(rest[12]), int(rest[19])]   # utime + stime, start time
         except (OSError, ValueError, IndexError):
             continue
@@ -421,7 +423,7 @@ def usage_linux() -> tuple:
         try:
             argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
             if not argv[0]:                 # kernel threads and some sandboxes (gVisor) leave cmdline empty
-                argv = [Path(f"/proc/{pid}/comm").read_text().strip()]
+                argv = [Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()]
         except OSError:
             continue
         top.append({"name": process_name(argv), "pid": int(pid), "cpu": round(share)})
