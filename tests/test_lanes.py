@@ -945,6 +945,8 @@ class PullRequestsAndMedia(unittest.TestCase):
             answer.headers = {}
         for answer in answers:
             answer.headers = {}
+        for answer in answers:
+            answer.headers = {}
         with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
                 mock.patch.object(lanes.time, "time", return_value=at or time.time()):
             poller.refresh()
@@ -1044,6 +1046,25 @@ class PullRequestsAndMedia(unittest.TestCase):
             poller._token_at = now + 3600
             poller.refresh()
         self.assertEqual(sum("gone" in url for url in asked), 2)
+
+    def test_an_image_stays_an_image_when_github_does_not_answer(self):
+        link = "https://github.com/user-attachments/assets/shot-abcdef"
+        for body in (f"![Shot]({link})", f'<img alt="Shot" src="{link}">'):
+            for status in (404, 429, 502):
+                with self.subTest(body=body, status=status):
+                    poller = self.poller_with([], lambda *a, **k: (status, {}, None))
+                    poller._query_owner = lambda *a: [self.pr(1, body)]
+                    poller.refresh()
+                    pr, = json.loads(poller.body)["prs"]
+                    self.assertEqual([(m["kind"], m["label"]) for m in pr["media"]], [("image", "Shot")])
+
+    def test_an_attachment_is_asked_about_again_after_a_rate_limit(self):
+        answers = [(429, {}, None), (401, {}, None), (206, {"Content-Type": "image/png"}, None)]
+        poller = self.poller_with(["shot-abcdef"], lambda *a, **k: answers.pop(0) if len(answers) > 1 else answers[0])
+        for _ in range(3):
+            poller.refresh()
+        pr, = json.loads(poller.body)["prs"]
+        self.assertEqual([m["kind"] for m in pr["media"]], ["image"])
 
     def test_the_agent_does_not_load_a_thread_pool(self):
         """The agent starts every 5 seconds on every machine, and concurrent.futures brings in logging."""

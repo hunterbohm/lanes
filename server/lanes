@@ -901,7 +901,9 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
             return
         kind = ext or hint_kind
         if kind is None and is_attachment:
-            kind = probe_kind(norm) if probe_kind else "video"
+            kind = probe_kind(norm) if probe_kind else None
+            if kind is None and norm in found:      # GitHub didn't say: keep what the description says, such as ![an image]
+                kind = found[norm]["kind"]
         if kind not in ("video", "image"):
             kind = "video" if is_attachment else "image"
         nice_label = label.strip()[:60] if label and label.strip() else _label_from_url(
@@ -1144,12 +1146,13 @@ class PullRequestPoller:
                 return 502, {"Content-Type": "text/plain"}, None
         return 502, {"Content-Type": "text/plain"}, None
 
-    def probe_media_kind(self, norm_url: str) -> str:
+    def probe_media_kind(self, norm_url: str) -> str | None:
+        """What GitHub says an attachment is, or None when it doesn't answer."""
         cached = self._kind_cache.get(norm_url)
         if cached:
             return cached
         if time.time() < self._refused.get(norm_url, 0):
-            return "video"
+            return None
         status, headers, resp = self.open_media_upstream(norm_url, range_header="bytes=0-0")
         if resp is not None:
             resp.close()
@@ -1162,9 +1165,9 @@ class PullRequestPoller:
             kind = "image" if ct.startswith("image/") else "video"
             self._kind_cache[norm_url] = kind
             return kind
-        if status in (404, 410):            # not 429 or 401: those pass, and until then an image shows as a video
+        if status in (404, 410):            # not a rate limit (429 or 403) or an old token (401): those pass
             self._refused[norm_url] = time.time() + PROBE_AGAIN_S
-        return "video"
+        return None
 
     def probe_new_media(self, nodes: list[dict]) -> None:
         """Learn what every new attachment is, many at a time, before the PRs are read one by one. A link says neither
