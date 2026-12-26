@@ -59,8 +59,8 @@ if [[ -n $tunnel ]]; then
     <string>-o</string><string>ClearAllForwardings=no</string>
     <string>-o</string><string>ExitOnForwardFailure=yes</string>
     <string>-o</string><string>ConnectTimeout=10</string>
-    <string>-o</string><string>ServerAliveInterval=15</string>
-    <string>-o</string><string>ServerAliveCountMax=3</string>
+    <string>-o</string><string>ServerAliveInterval=5</string>
+    <string>-o</string><string>ServerAliveCountMax=2</string>
     <string>-L</string><string>127.0.0.1:8792:127.0.0.1:8792</string>
     <string>--</string><string>$tunnel</string>
   </array>
