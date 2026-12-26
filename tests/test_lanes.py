@@ -73,9 +73,10 @@ class SystemdJournal(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.journal = []            # (unit, message) in the order they were logged
         self.units = [f"actions.runner.o-r.{n}.service" for n in "ab"]
-        self.calls = []
+        self.calls, self.errors = [], []
         self.processes = ""
         self.busy = False
+        self.readable = True         # this user may read the system journal, and not only what its own runners print
 
     def run_command(self, args, timeout=20, failed=""):
         self.calls.append(args)
@@ -91,11 +92,14 @@ class SystemdJournal(unittest.TestCase):
         for flag in {"--cursor", "--after-cursor"} & set(args):
             at = int(args[args.index(flag) + 1])
             rows = [json.dumps({"_SYSTEMD_UNIT": u, "MESSAGE": m, "__CURSOR": str(i + 1)}) + "\n"
-                    for i, (u, m) in enumerate(self.journal) if i + 1 >= at and f"_SYSTEMD_UNIT={u}" in args]
+                    for i, (u, m) in enumerate(self.journal) if i + 1 >= at and f"_SYSTEMD_UNIT={u}" in args and (self.readable or u == self.units[0])]
             return "".join(rows[flag == "--after-cursor":])        # systemd before 254 skips a row, whichever it is
         if self.busy:                   # journalctl was stopped at its time limit
             return failed
-        return "".join(f"{m}\n" for u, m in self.journal if u == args[args.index("-u") + 1])
+        if "--system" in args:
+            return "some line\n" if self.readable else ""
+        unit = args[args.index("-u") + 1]
+        return "".join(f"{m}\n" for u, m in self.journal if u == unit and (self.readable or u == self.units[0]))
 
     def say(self, unit, ago, text):
         self.journal.append((self.units[unit], f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(self.NOW - ago))}: {text}"))
@@ -104,7 +108,7 @@ class SystemdJournal(unittest.TestCase):
         """What each runner's log says now, and how many times 7 hours of journal were read for it."""
         self.calls.clear()
         with mock.patch.object(lanes.time, "time", return_value=self.NOW + later):
-            jobs, recent = lanes.runner_services(self.NOW + later)
+            jobs, recent = lanes.runner_services(self.NOW + later, self.errors)
         return sorted((r["label"], r["job"], r["result"], r["finished"] - r["started"]) for r in recent), \
             sum("--since" in call for call in self.calls)
 
@@ -126,7 +130,7 @@ class SystemdJournal(unittest.TestCase):
         def running(later):
             self.calls.clear()
             with mock.patch.object(lanes.time, "time", return_value=self.NOW + later):
-                jobs, _ = lanes.runner_services(self.NOW + later)
+                jobs, _ = lanes.runner_services(self.NOW + later, self.errors)
             return [(j["label"], j["job"]) for j in jobs], sum(call[0] == "ps" for call in self.calls)
         self.say(0, 600, "Running job: build")
         self.say(0, 500, "Job build completed with result: Succeeded")
@@ -145,7 +149,7 @@ class SystemdJournal(unittest.TestCase):
             for worker in (real, link):
                 self.processes = f"{worker}/bin/Runner.Worker spawnclient\n"
                 with self.subTest(worker=worker.name), mock.patch.object(lanes, "systemd_runners", return_value=[("r", f"{link}/", log)]):
-                    self.assertEqual([j["job"] for j in lanes.runner_services(self.NOW)[0]], ["test"])
+                    self.assertEqual([j["job"] for j in lanes.runner_services(self.NOW, [])[0]], ["test"])
 
     def test_it_starts_over_for_a_new_runner_and_every_hour(self):
         self.read()
@@ -164,6 +168,26 @@ class SystemdJournal(unittest.TestCase):
         self.busy = False
         self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
         self.assertEqual(self.read(10), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_a_runner_whose_log_may_not_be_read_is_named_until_it_can_be(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.say(1, 400, "Running job: test")
+        self.say(1, 300, "Job test completed with result: Succeeded")
+        self.readable = False
+        for later, reads in ((0, 2), (5, 0), (55, 0), (65, 2)):
+            self.errors.clear()
+            self.assertEqual(self.read(later), ([("o-r.a", "build", "success", 100)], reads))      # its own runner shows
+            self.assertRegex(self.errors[0], r"can't read the log of 1 runner, so their jobs don't show: run `sudo usermod -aG systemd-journal ")
+            self.assertEqual(len(self.errors), 1)
+        self.readable = True
+        self.errors.clear()
+        self.assertEqual(len(self.read(130)[0]), 2)
+        self.assertEqual(self.errors, [])
+        self.journal.clear()                                    # a runner that never printed anything is no reason to warn
+        self.units.append("actions.runner.o-r.new.service")
+        self.read(135)
+        self.assertEqual(self.errors, [])
 
     def test_the_first_line_after_another_services_is_not_lost(self):
         self.journal.append(("cron.service", "a line of no runner"))

@@ -18,7 +18,7 @@ cp lanes.html "$HOME/.local/share/lanes/lanes.html"
 echo "installed ~/.local/bin/lanes $("$HOME/.local/bin/lanes" --version) (Python: $python)"
 # On Linux the agent reads runner output from the system journal, which needs the systemd-journal (or adm) group.
 if [[ $(uname) == Linux ]] && ! id -nG | grep -qwE 'systemd-journal|adm|wheel|root'; then
-  echo "note: $USER can't read the system journal, so runner jobs won't show. Run: sudo usermod -aG systemd-journal $USER"
+  echo "note: $USER can't read the system journal, so runner jobs won't show. Run: sudo usermod -aG systemd-journal $USER, then restart this machine"
 fi
 
 [[ "${1:-}" == "--hub" ]] || exit 0
