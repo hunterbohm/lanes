@@ -336,9 +336,12 @@ class Server(unittest.TestCase):
             self.assertEqual(int(reply.headers["Content-Length"]), len(sent))
         self.assertEqual(gzip.decompress(sent), body)
         self.assertLess(len(sent), len(body) / 5)
-        with urllib.request.urlopen(url) as reply:          # curl, or anything else that did not ask
-            self.assertIsNone(reply.headers.get("Content-Encoding"))
-            self.assertEqual(reply.read(), body)
+        began = time.monotonic()                            # curl, a client that refuses gzip, and a hostile header
+        for headers in ({}, {"Accept-Encoding": "gzip;q=0, identity"}, {"Accept-Encoding": "a" + " " * 60000 + "a"}):
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as reply:
+                self.assertIsNone(reply.headers.get("Content-Encoding"))
+                self.assertEqual(reply.read(), body)
+        self.assertLess(time.monotonic() - began, 2)
 
 
 class MachineUsage(unittest.TestCase):

@@ -1489,7 +1489,8 @@ def serve(source, host: str, port: int, names: list | None = None, prs_source=No
     class Handler(BaseHTTPRequestHandler):
         def reply(self, code: int, body: bytes = b"", kind: str = "application/json", head: bool = False) -> None:
             # Six hours of jobs from a busy fleet is over 600 KB, and it is asked for every 5 seconds through a tunnel.
-            pack = len(body) > 1024 and "gzip" in re.split(r"\s*,\s*", self.headers.get("Accept-Encoding", ""))
+            asked = [name.strip() for name in self.headers.get("Accept-Encoding", "").split(",")]
+            pack = len(body) > 1024 and "gzip" in asked
             if pack:
                 body = zipped(body)
             self.send_response(code)
