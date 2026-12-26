@@ -157,19 +157,25 @@ class SystemdJournal(unittest.TestCase):
         self.read()
         state = lanes.STATE_DIR / "journal.json"
         good = json.loads(state.read_text())
-        for lines in (None, self.units, {u: None for u in self.units}, {u: [1] for u in self.units}, {u: ["x"] for u in self.units}):
-            state.write_text(json.dumps({**good, "lines": lines}))
-            self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
+        lines = (None, self.units, {u: None for u in self.units}, {u: [1] for u in self.units}, {u: ["x"] for u in self.units})
+        for damage in [{"lines": bad} for bad in lines] + [{"cursor": bad} for bad in (None, "", 1, ["1"])] + [{"since": "now"}]:
+            with self.subTest(damage):
+                state.write_text(json.dumps({**good, **damage}))
+                self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
 
     def test_a_full_disk_does_not_collect_files(self):
-        def write(path, text):
-            path.touch()
-            raise OSError(28, "No space left on device")
-        with mock.patch.object(lanes.Path, "write_text", write):
-            for pid in range(3):
-                with mock.patch.object(lanes.os, "getpid", return_value=pid):
-                    self.read(pid)
-        self.assertLessEqual(len(list(lanes.STATE_DIR.iterdir())), 1)
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+
+        def full(handle, mode):
+            os.close(handle)
+            out = mock.MagicMock()
+            out.__enter__.return_value.write.side_effect = OSError(28, "No space left on device")
+            return out
+        with mock.patch.object(lanes, "open", full, create=True):
+            for later in range(3):
+                self.assertEqual(self.read(later), ([("o-r.a", "build", "success", 100)], 2))
+        self.assertEqual(list(lanes.STATE_DIR.iterdir()), [])
 
     def test_jobs_older_than_the_window_are_forgotten(self):
         self.say(0, 600, "Running job: build")

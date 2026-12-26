@@ -164,8 +164,8 @@ def journal_lines(units: list, now: float) -> dict:
     hours, changed = RECENT_S // 3600 + 1, True
     try:
         kept = json.loads((STATE_DIR / "journal.json").read_text())
-        known = (list(kept["lines"].keys()) == units and 0 <= now - kept["since"] < 3600 and bool(kept["cursor"])
-                 and all(LOG_LINE.search(line.rstrip()) for said in kept["lines"].values() for line in said))
+        known = (list(kept["lines"].keys()) == units and 0 <= now - kept["since"] < 3600 and kept["cursor"]
+                 and isinstance(kept["cursor"], str) and all(LOG_LINE.search(line.rstrip()) for said in kept["lines"].values() for line in said))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         known = False
     if known:
