@@ -423,7 +423,7 @@ def usage_linux() -> tuple:
         try:
             argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
             if not argv[0]:                 # kernel threads and some sandboxes (gVisor) leave cmdline empty
-                argv = [Path(f"/proc/{pid}/comm").read_text().strip()]
+                argv = [Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()]
         except OSError:
             continue
         top.append({"name": process_name(argv), "pid": int(pid), "cpu": round(share)})

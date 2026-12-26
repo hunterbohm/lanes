@@ -67,8 +67,8 @@ class SystemdJournal(unittest.TestCase):
     def setUp(self):
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
-        for name, value in (("STATE_DIR", Path(state.name)), ("run", self.run_command)):
-            patcher = mock.patch.object(lanes, name, value)
+        for owner, name, value in ((lanes, "STATE_DIR", Path(state.name)), (lanes, "run", self.run_command), (sys, "platform", "linux")):
+            patcher = mock.patch.object(owner, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.journal = []            # (unit, message) in the order they were logged
@@ -638,19 +638,21 @@ class MachineUsage(unittest.TestCase):
         hz = os.sysconf("SC_CLK_TCK")
         first = (0, 0, 100.0, {"20": [0, 10]})
         later = (500, 1000, 101.0, {"20": [hz, 10]})
+        comm = Path(state.name, "comm")
+        comm.write_bytes(b"gvisor_\xffsentry\n")         # a name can hold any bytes
 
         def fake(*a):
             if "cmdline" in str(a[0]):
                 return mock.Mock(read_bytes=lambda: b"")
             if str(a[0]).endswith("/comm"):
-                return mock.Mock(read_text=lambda: "gvisor_sentry\n")
+                return comm
             return Path(*a)
         with mock.patch.object(lanes, "STATE_DIR", Path(state.name)), \
                 mock.patch.object(lanes, "linux_ticks", side_effect=[first, later]), \
                 mock.patch.object(lanes.time, "sleep"), \
                 mock.patch.object(lanes, "Path", side_effect=fake):
             _, top = lanes.usage_linux()
-        self.assertEqual(top[0]["name"], "gvisor_sentry")
+        self.assertEqual(top[0]["name"], "gvisor_\ufffdsentry")
 
     def test_cpu_share_since_the_last_reading(self):
         if not hasattr(lanes, "usage_linux"):
