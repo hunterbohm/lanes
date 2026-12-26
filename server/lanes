@@ -1344,7 +1344,10 @@ class Hub:
 
     def read(self, machine: dict) -> dict:
         if not machine.get("ssh"):
-            return agent()
+            try:
+                return agent()
+            except Exception as error:      # such as a mistake in agent.toml
+                return {"error": f"agent failed: {type(error).__name__}: {error}"[:160]}
         # An agent from before --gzip ignores it and sends plain JSON.
         command = machine.get("command", "~/.local/bin/lanes agent" + ("" if machine["name"] in self.plain else " --gzip"))
         ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",

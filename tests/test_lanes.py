@@ -273,6 +273,21 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(body["running"], 1)
         self.assertEqual(body["history"][0]["machine"], "a")
 
+    def test_the_hubs_own_broken_agent_shows_as_failed(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "STATE_DIR", Path(folder)), \
+                mock.patch.object(lanes, "CONFIG_DIR", Path(folder)), mock.patch.object(lanes, "usage", return_value={"cpu": 5.0}):
+            hub = lanes.Hub({"machines": [{"name": "a"}]})
+            config = Path(folder, "agent.toml")
+            config.write_text("runner_services = false")
+            hub.refresh()
+            self.assertEqual(json.loads(hub.body)["machines"][0]["cpu"], 5.0)
+            config.write_text("runner_services = ")
+            hub.refresh()
+        machine = json.loads(hub.body)["machines"][0]
+        self.assertFalse(machine["ok"])
+        self.assertIn("agent failed: TOMLDecodeError: Invalid value", machine["error"])
+        self.assertNotIn("cpu", machine)
+
     def test_a_source_can_report_for_another_machine(self):
         body = self.hub({"a": {"jobs": [{"repo": "o/r", "job": "j", "state": "starting", "machine": "cloud"}],
                                "machines": [{"name": "cloud", "meter": {"value": 1, "max": 2}}]}},
