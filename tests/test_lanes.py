@@ -81,10 +81,11 @@ class SystemdJournal(unittest.TestCase):
             return f"/srv/{asked[0]}\n" if "-P" in args else "\n\n".join(f"Id={u}\nWorkingDirectory=/srv/{u}" for u in asked) + "\n"
         if "--show-cursor" in args:
             return f"some line\n-- cursor: {len(self.journal)}\n"
-        if "--after-cursor" in args:
-            after = int(args[args.index("--after-cursor") + 1])
-            return "".join(json.dumps({"_SYSTEMD_UNIT": u, "MESSAGE": m, "__CURSOR": str(i + 1)}) + "\n"
-                           for i, (u, m) in enumerate(self.journal) if i >= after and f"_SYSTEMD_UNIT={u}" in args)
+        for flag in {"--cursor", "--after-cursor"} & set(args):
+            at = int(args[args.index(flag) + 1])
+            rows = [json.dumps({"_SYSTEMD_UNIT": u, "MESSAGE": m, "__CURSOR": str(i + 1)}) + "\n"
+                    for i, (u, m) in enumerate(self.journal) if i + 1 >= at and f"_SYSTEMD_UNIT={u}" in args]
+            return "".join(rows[flag == "--after-cursor":])        # systemd before 254 skips a row, whichever it is
         if self.busy:                   # journalctl was stopped at its time limit
             return failed
         return "".join(f"{m}\n" for u, m in self.journal if u == args[args.index("-u") + 1])
@@ -131,6 +132,44 @@ class SystemdJournal(unittest.TestCase):
         self.busy = False
         self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
         self.assertEqual(self.read(10), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_the_first_line_after_another_services_is_not_lost(self):
+        self.journal.append(("cron.service", "a line of no runner"))
+        self.read()
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_odd_messages_are_passed_over(self):
+        self.read()
+        for odd in (None, ["one", "two"], [[27, 91], "two"], [300], list(b"\x1b[31mred\xff"), "a\u2028b"):
+            self.journal.append((self.units[0], odd))
+        cursor = len(self.journal)
+        self.read(5)
+        self.assertEqual(json.loads((lanes.STATE_DIR / "journal.json").read_text())["cursor"], str(cursor))
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.assertEqual(self.read(10), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_a_damaged_state_file_means_reading_it_all_again(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.read()
+        state = lanes.STATE_DIR / "journal.json"
+        good = json.loads(state.read_text())
+        for lines in (None, self.units, {u: None for u in self.units}, {u: [1] for u in self.units}, {u: ["x"] for u in self.units}):
+            state.write_text(json.dumps({**good, "lines": lines}))
+            self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
+
+    def test_a_full_disk_does_not_collect_files(self):
+        def write(path, text):
+            path.touch()
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(lanes.Path, "write_text", write):
+            for pid in range(3):
+                with mock.patch.object(lanes.os, "getpid", return_value=pid):
+                    self.read(pid)
+        self.assertLessEqual(len(list(lanes.STATE_DIR.iterdir())), 1)
 
     def test_jobs_older_than_the_window_are_forgotten(self):
         self.say(0, 600, "Running job: build")

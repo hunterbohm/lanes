@@ -148,22 +148,25 @@ def journal_lines(units: list, now: float) -> dict:
     state, hours = STATE_DIR / "journal.json", RECENT_S // 3600 + 1
     try:
         kept = json.loads(state.read_text())
-        known = list(kept["lines"]) == units and 0 <= now - kept["since"] < 3600 and bool(kept["cursor"])
-    except (OSError, ValueError, KeyError, TypeError):
+        known = (list(kept["lines"].keys()) == units and 0 <= now - kept["since"] < 3600 and bool(kept["cursor"])
+                 and all(LOG_LINE.search(line.rstrip()) for said in kept["lines"].values() for line in said))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         known = False
     if known:
         lines, cursor = kept["lines"], kept["cursor"]
+        # Not --after-cursor: systemd 252 (Debian 12) then skips the first new line when the cursor is at a line of a unit
+        # that is not one of these.
         for row in run(["journalctl", "--no-pager", "-q", "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_UNIT",
-                        "--after-cursor", cursor, *(f"_SYSTEMD_UNIT={unit}" for unit in units)]).splitlines():
+                        "--cursor", cursor, *(f"_SYSTEMD_UNIT={unit}" for unit in units)]).splitlines():
             try:
                 entry = json.loads(row)
-                unit, line, cursor = entry["_SYSTEMD_UNIT"], entry["MESSAGE"], entry["__CURSOR"]
-            except (ValueError, KeyError):
+                cursor, unit, line = entry["__CURSOR"], entry["_SYSTEMD_UNIT"], entry["MESSAGE"]
+                if not isinstance(line, str):   # a list of byte values, where some can't be printed; null when very long
+                    line = bytes(line).decode("utf-8", "replace")
+            except (ValueError, KeyError, TypeError):
                 continue
-            if isinstance(line, list):          # how journalctl writes a line with unprintable bytes in it
-                line = bytes(line).decode("utf-8", "replace")
-            # A line printed while the 7 hours were being read is in both reads.
-            if isinstance(line, str) and LOG_LINE.search(line.rstrip()) and line not in lines[unit]:
+            # The line at the cursor, or one printed while the 7 hours were being read, is there already.
+            if LOG_LINE.search(line.rstrip()) and line not in lines[unit]:
                 lines[unit].append(line)
         if cursor == kept["cursor"]:
             state = None                        # nothing new to save
@@ -180,9 +183,8 @@ def journal_lines(units: list, now: float) -> dict:
     if state:
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            new = STATE_DIR / f"journal.json.{os.getpid()}"
-            new.write_text(json.dumps({**kept, "cursor": cursor, "lines": lines}))
-            new.replace(state)
+            (STATE_DIR / "journal.json.new").write_text(json.dumps({**kept, "cursor": cursor, "lines": lines}))
+            (STATE_DIR / "journal.json.new").replace(state)
         except OSError:
             pass
     return lines
