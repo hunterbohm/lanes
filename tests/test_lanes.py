@@ -955,17 +955,25 @@ class PullRequestsAndMedia(unittest.TestCase):
 
         def open_media(url, range_header=None, head=False):
             asked.append(url)
-            return (404 if "gone" in url else 502), {"Content-Type": "text/plain"}, None
-        poller = self.poller_with(["gone-abcdef", "hiccup-abcdef"], open_media)
+            return next(code for word, code in said.items() if word in url), {"Content-Type": "text/plain"}, None
+        said = {"gone": 404, "hiccup": 502, "too-many": 429}
+        poller = self.poller_with(["gone-abcdef", "hiccup-abcdef", "too-many-abcdef"], open_media)
         for _ in range(3):
             poller.refresh()
         self.assertEqual(sum("gone" in url for url in asked), 1)
-        self.assertGreaterEqual(sum("hiccup" in url for url in asked), 3)       # GitHub's own trouble is retried
+        for passing in ("hiccup", "too-many"):                                  # GitHub's own trouble, a rate limit: retried
+            self.assertGreaterEqual(sum(passing in url for url in asked), 3)
         now = time.time()
         with mock.patch.object(lanes.time, "time", return_value=now + 3600):
             poller._token_at = now + 3600
             poller.refresh()
         self.assertEqual(sum("gone" in url for url in asked), 2)
+
+    def test_the_agent_does_not_load_a_thread_pool(self):
+        """The agent starts every 5 seconds on every machine, and concurrent.futures brings in logging."""
+        code = "import runpy, sys; runpy.run_path(sys.argv[1]); print('logging' in sys.modules)"
+        out = subprocess.run([sys.executable, "-c", code, str(ROOT / "server" / "lanes")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "False", out.stderr)
 
     def test_server_serves_prs_and_media_with_sandbox_headers(self):
         self.need("PullRequestPoller")

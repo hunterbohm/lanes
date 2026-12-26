@@ -40,7 +40,6 @@ try:
     import tomllib
 except ImportError:      # Python before 3.11: only `lanes demo` works
     tomllib = None
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -59,7 +58,7 @@ LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
 PROBES_AT_ONCE = 16
-PROBE_AGAIN_S = 600             # an attachment GitHub refused (deleted, or not ours to read) is asked about again after this
+PROBE_AGAIN_S = 600             # an attachment GitHub doesn't find (deleted, or not ours to read) is asked about again after this
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
 MEDIA_CHUNK_BYTES = 65536
 SAMPLE_EVERY_S = 30              # CPU, GPU and heat samples for the sparklines, kept 2 hours
@@ -1151,7 +1150,7 @@ class PullRequestPoller:
             kind = "image" if ct.startswith("image/") else "video"
             self._kind_cache[norm_url] = kind
             return kind
-        if 400 <= status < 500:
+        if status in (404, 410):            # not 429 or 401: those pass, and until then an image shows as a video
             self._refused[norm_url] = time.time() + PROBE_AGAIN_S
         return "video"
 
@@ -1162,8 +1161,17 @@ class PullRequestPoller:
         for node in nodes:
             extract_pr_media(str(node.get("body") or ""), ((node.get("comments") or {}).get("nodes")) or [], self.owners,
                              probe_kind=lambda url: links.setdefault(url) or "video")
-        with ThreadPoolExecutor(PROBES_AT_ONCE) as pool:
-            list(pool.map(self.probe_media_kind, links))
+        todo = iter(list(links))
+
+        def probe() -> None:
+            for url in todo:
+                self.probe_media_kind(url)
+        # Not a ThreadPoolExecutor: loading it costs every agent pass 25 ms, and Ctrl-C would wait for all its work.
+        threads = [threading.Thread(target=probe, daemon=True) for _ in range(min(PROBES_AT_ONCE, len(links)))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
 
     def _query_owner_page(self, owner: str, limit: int, token: str, after: str | None = None) -> tuple[list[dict], str | None]:
         q = f"is:pr is:open user:{owner} sort:updated-desc"
