@@ -55,11 +55,11 @@ jobs:
         if: github.event_name == 'pull_request'
         run: GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" node "$RUNNER_TEMP/tq.mjs" guard
 
-      # Fast checks first so a typo fails in seconds.
-      - run: python -m py_compile server/lanes
-      - run: for script in app/*.sh server/install.sh; do bash -n "$script"; done
-      - run: python -m unittest discover -s tests -v
-
       - name: New tests fail on the code before the PR
         if: github.event_name == 'pull_request'
         run: GITHUB_EVENT_PATH="$RUNNER_TEMP/event.json" node "$RUNNER_TEMP/tq.mjs" fail-first
+
+      # Quick ones first, so a typo fails in seconds.
+      - run: python -m py_compile server/lanes
+      - run: for script in app/*.sh server/install.sh; do bash -n "$script"; done
+      - run: python -m unittest discover -s tests -v
