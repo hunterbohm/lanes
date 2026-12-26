@@ -48,6 +48,7 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "lanes"
 PAGE_PLACES = (Path(__file__).resolve().parent / "lanes.html", Path.home() / ".local/share/lanes/lanes.html")
 RECENT_S = 6 * 3600              # finished jobs are kept this long
+FAILED_S = 30 * 60               # the menu bar app shows a red dot this long after a failure
 REFRESH_S = 5
 SLOW_S = 2                       # a pass waits this long for every machine; one that takes longer joins when it answers
 STUCK_S = 60                     # a read still going after this shows as an error, not as the machine's last good reading
@@ -1479,7 +1480,7 @@ class Hub:
             "version": VERSION, "updated": int(now),
             "running": sum(1 for j in jobs if j.get("state", "running") == "running"),
             "starting": sum(1 for j in jobs if j.get("state") == "starting"),
-            "machines": machines, "history": history, "recent": history[::-1][:12], "samples": self.samples,
+            "machines": machines, "history": history, "recent": newest(history, now), "samples": self.samples,
             "queue": self.queue_snap,
             "pr_summary": self.prs.summary if self.prs else None,
         }).encode()
@@ -1536,6 +1537,11 @@ def heat(machine: dict) -> str | None:
         if isinstance(gpu, dict) and isinstance(gpu.get("temp"), (int, float)) and gpu["temp"] >= GPU_HOT_C:
             parts.append(f"GPU {gpu['temp']:.0f}°C")
     return ", ".join(parts) or None
+
+
+def newest(history: list, now: float) -> list:
+    """`recent`, newest first: the last 12 jobs, and older failures for as long as the menu bar app's red dot stays."""
+    return [r for i, r in enumerate(reversed(history)) if i < 12 or r.get("result") == "failure" and now - r["finished"] < FAILED_S]
 
 
 def page() -> bytes:
@@ -1807,7 +1813,7 @@ def demo() -> None:
         }
         pr_summary = {"open": 3, "repos": 3, "with_proof": 1, "failing": 1, "merge_ready": 1, "updated": int(now), "error": None}
         return json.dumps({"version": VERSION, "updated": int(now), "running": sum(len(m["jobs"]) for m in ms), "starting": 0,
-                           "machines": ms, "history": done, "recent": done[::-1][:12], "samples": samples,
+                           "machines": ms, "history": done, "recent": newest(done, now), "samples": samples,
                            "queue": queue, "pr_summary": pr_summary}).encode()
 
     def demo_media(query: dict, range_header: str | None, head: bool):

@@ -315,6 +315,14 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(body["starting"], 1)
         self.assertEqual(body["running"], 0)
 
+    def test_recent_keeps_a_failure_for_30_minutes(self):
+        now = int(time.time())
+        jobs = [{"job": "old", "result": "failure", "finished": now - 1900}, {"job": "early", "result": "success", "finished": now - 1700},
+                {"job": "bad", "result": "failure", "finished": now - 1700},
+                *({"job": f"ok{i}", "result": "success", "finished": now - 60 + i} for i in range(12))]
+        body = self.hub({"a": {"recent": jobs}}, [{"name": "a"}])
+        self.assertEqual([r["job"] for r in body["recent"]], [f"ok{i}" for i in range(11, -1, -1)] + ["bad"])
+
     def test_machines_command_keeps_valid_unique_entries(self):
         hub = lanes.Hub({"machines_command": "x"})
         with mock.patch.object(lanes, "run_source", return_value={"machines": [
