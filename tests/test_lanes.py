@@ -1029,6 +1029,23 @@ class PullRequestsAndMedia(unittest.TestCase):
     def answer(self, *nodes, **more):
         return {"data": {"search": {"nodes": nodes, "pageInfo": {}}}, **more}
 
+    def test_a_list_that_stops_early_says_how_many_there_are(self):
+        def page(count, more, *numbers):
+            return {"data": {"search": {"nodes": [self.pr(n, updatedAt=f"2026-01-{n:02}T00:00:00Z") for n in numbers], "issueCount": count,
+                                        "pageInfo": {"hasNextPage": more, "endCursor": "c" if more else None}}}}
+
+        def said(config, *pages):
+            poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": "", "max_prs": 2, **config})
+            body = self.poll(poller, *pages)
+            self.assertEqual(poller.summary["on_github"], body["on_github"])
+            return body["total"], body["on_github"]
+        self.assertEqual(said({}, page(2, False, 1, 2)), (2, None))
+        self.assertEqual(said({}, page(3, False, 1, 2, 3)), (2, 3))                                     # the hub cut it
+        self.assertEqual(said({"exclude_repos": ["alice/app"]}, page(2, False, 1, 2)), (0, None))       # left out on purpose
+        with mock.patch.object(lanes.PullRequestPoller, "_query_owner", lambda self, owner, limit, token: self._query_owner_page(owner, 40, token)[0]):
+            self.assertEqual(said({}, page(90, True, 1, 2)), (2, 90))                                   # GitHub had more pages
+            self.assertEqual(said({"owners": ["alice", "bob"]}, page(90, True, 1), page(7, False, 2)), (2, 97))
+
     def test_an_error_in_place_of_the_list_keeps_the_last_one(self):
         limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded. Please include the request ID 77."}]
         for said in ({"errors": limited}, {"data": None, "errors": limited}, {"data": {"search": None}, "errors": limited},

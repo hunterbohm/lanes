@@ -1265,7 +1265,7 @@
       ...(p.done.length ? doneRows(p.done.slice(0, 4), now, false) : [el('div', { class: 'empty', text: 'No job has finished in the last 6 hours.' })]),
       machineTable(),
       el('div', { class: 'foot' }, el('a', link(''), 'Open full dashboard', icon('ext')),
-        s && s.open ? el('a', { ...link('#prs'), text: `${plural(s.open, 'PR')}${s.with_proof ? ` · ${s.with_proof} with proof` : ''}` }) : null,
+        s && s.open ? el('a', { ...link('#prs'), text: `${s.on_github ? `${s.open} of ${plural(s.on_github, 'PR')}` : plural(s.open, 'PR')}${s.with_proof ? ` · ${s.with_proof} with proof` : ''}` }) : null,
         el('span', { text: 'Esc to close' })));
     app.replaceChildren(...kids);
   }
@@ -1756,6 +1756,7 @@
     keepFocus(ui.views.prs, () => {
       ui.prTitle.textContent = plural(scope.length, 'open pull request');
       ui.prSay.replaceChildren(...dotted([
+        prs.on_github ? el('b', { text: `only the ${prs.total} updated last, of ${prs.on_github} on GitHub` }) : null,
         el('span', {}, 'across ', el('b', { text: repos.length }), repos.length === 1 ? ' repo' : ' repos'),
         el('span', {}, el('b', { text: scope.filter((r) => r.pr.has_proof).length }), ' with proof'),
         el('span', {}, el('b', { text: scope.filter((r) => r.pr.merge_ready).length }), ' ready to merge'),

@@ -1127,6 +1127,7 @@ class PullRequestPoller:
         self._refused: dict[str, float] = {}        # attachment -> when to ask about it again
         self._owner_cache: dict[str, list[dict]] = {}
         self._good_at: dict[str, int] = {}          # owner -> when its list was last read
+        self._open: dict[str, tuple[int, bool]] = {}    # owner -> how many GitHub says are open, and whether more were left to read
         self._errors: list[str] = []                # what went wrong in this pass
         self._listed_media: set[str] = set()        # the `src` of every proof image and video in the list
         self._wanted = threading.Event()            # set when a page asks for the list
@@ -1250,7 +1251,7 @@ class PullRequestPoller:
             thread.join()
 
     def _query_owner_page(self, owner: str, limit: int, token: str, after: str | None = None) -> tuple[list[dict], str | None]:
-        q = f"is:pr is:open user:{owner} sort:updated-desc"
+        q = f"is:pr is:open archived:false user:{owner} sort:updated-desc"
         payload = json.dumps({"query": PR_GRAPHQL_QUERY, "variables": {"q": q, "first": limit, "after": after}}).encode()
         req = urllib.request.Request(
             "https://api.github.com/graphql",
@@ -1278,6 +1279,7 @@ class PullRequestPoller:
             print(f"pr refresh {note}", file=sys.stderr, flush=True)
         page_info = search.get("pageInfo") or {}
         next_cursor = page_info.get("endCursor") if page_info.get("hasNextPage") else None
+        self._open[owner] = search.get("issueCount") or 0, next_cursor is not None
         return nodes, next_cursor
 
     def _query_owner(self, owner: str, limit: int, token: str) -> list[dict]:
@@ -1400,6 +1402,8 @@ class PullRequestPoller:
             for pr in self._owner_cache.get(owner, []):
                 seen[pr["id"]] = pr
         prs = sorted(seen.values(), key=lambda p: (p.get("updated_at") or 0, p["number"]), reverse=True)[:self.max_prs]
+        cut = len(seen) > len(prs) or any(more for _, more in self._open.values())
+        on_github = sum(count for count, _ in self._open.values()) if cut else None     # None: the list holds them all
         by_repo: dict[str, dict] = {}
         for pr in prs:
             r = by_repo.setdefault(pr["repo"], {"name": pr["repo"], "count": 0, "with_proof": 0, "failing": 0, "merge_ready": 0})
@@ -1416,6 +1420,7 @@ class PullRequestPoller:
         updated = min(self._good_at.values(), default=0)        # an owner that failed still shows its last list, so say how old
         self.summary = {
             "open": len(prs),
+            "on_github": on_github,
             "repos": len(repos),
             "with_proof": sum(1 for p in prs if p["has_proof"]),
             "failing": sum(1 for p in prs if p["ci"]["state"] == "failing"),
@@ -1430,6 +1435,7 @@ class PullRequestPoller:
             "updated": updated,
             "owners": self.owners,
             "total": len(prs),
+            "on_github": on_github,
             "repos": repos,
             "prs": prs,
         }).encode()
