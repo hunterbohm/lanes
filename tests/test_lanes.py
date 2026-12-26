@@ -54,6 +54,95 @@ class RunnerLogs(unittest.TestCase):
         self.assertEqual(lanes.running_job([]), (None, None))
 
 
+class SystemdJournal(unittest.TestCase):
+    """The agent runs every 5 seconds, so it must not read 7 hours of journal for every runner each time."""
+    NOW = float(lanes.stamp("2026-11-08 12:00:00Z"))
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        for name, value in (("STATE_DIR", Path(state.name)), ("run", self.run_command)):
+            patcher = mock.patch.object(lanes, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.journal = []            # (unit, message) in the order they were logged
+        self.units = [f"actions.runner.o-r.{n}.service" for n in "ab"]
+        self.calls = []
+        self.busy = False
+
+    def run_command(self, args, timeout=20, failed=""):
+        self.calls.append(args)
+        if args[0] == "ps":
+            return ""
+        if args[:2] == ["systemctl", "list-units"]:
+            return "".join(f"{unit} loaded active running x\n" for unit in self.units)
+        if args[:2] == ["systemctl", "show"]:
+            asked = [a for a in args if a.endswith(".service")]
+            return f"/srv/{asked[0]}\n" if "-P" in args else "\n\n".join(f"Id={u}\nWorkingDirectory=/srv/{u}" for u in asked) + "\n"
+        if "--show-cursor" in args:
+            return f"some line\n-- cursor: {len(self.journal)}\n"
+        if "--after-cursor" in args:
+            after = int(args[args.index("--after-cursor") + 1])
+            return "".join(json.dumps({"_SYSTEMD_UNIT": u, "MESSAGE": m, "__CURSOR": str(i + 1)}) + "\n"
+                           for i, (u, m) in enumerate(self.journal) if i >= after and f"_SYSTEMD_UNIT={u}" in args)
+        if self.busy:                   # journalctl was stopped at its time limit
+            return failed
+        return "".join(f"{m}\n" for u, m in self.journal if u == args[args.index("-u") + 1])
+
+    def say(self, unit, ago, text):
+        self.journal.append((self.units[unit], f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(self.NOW - ago))}: {text}"))
+
+    def read(self, later=0):
+        """What each runner's log says now, and how many times 7 hours of journal were read for it."""
+        self.calls.clear()
+        with mock.patch.object(lanes.time, "time", return_value=self.NOW + later):
+            jobs, recent = lanes.runner_services(self.NOW + later)
+        return sorted((r["label"], r["job"], r["result"], r["finished"] - r["started"]) for r in recent), \
+            sum("--since" in call for call in self.calls)
+
+    def test_a_pass_reads_only_what_came_after_the_last(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.say(1, 400, "Running job: test")
+        a, b = "o-r.a", "o-r.b"
+        self.assertEqual(self.read(), ([(a, "build", "success", 100)], 2))
+        self.say(1, 300, "sudo: pam_unix(sudo:session): session opened")
+        self.say(1, 200, "Job test completed with result: Failed")
+        self.say(0, 100, "Running job: lint")
+        self.assertEqual(self.read(5), ([(a, "build", "success", 100), (b, "test", "failure", 200)], 0))
+        self.say(0, 50, "Job lint completed with result: Succeeded")
+        self.assertEqual(self.read(10), ([(a, "build", "success", 100), (a, "lint", "success", 50), (b, "test", "failure", 200)], 0))
+        self.assertEqual(sum(call[:2] == ["systemctl", "show"] for call in self.calls), 1)
+
+    def test_it_starts_over_for_a_new_runner_and_every_hour(self):
+        self.read()
+        self.say(1, 100, "Running job: test")
+        self.say(1, 50, "Job test completed with result: Succeeded")
+        self.units.append("actions.runner.o-r.c.service")
+        self.assertEqual(self.read(5), ([("o-r.b", "test", "success", 50)], 3))
+        self.assertEqual(self.read(10)[1], 0)
+        self.assertEqual(self.read(3700), ([("o-r.b", "test", "success", 50)], 3))
+
+    def test_a_failed_read_is_tried_again_on_the_next_pass(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.busy = True
+        self.assertEqual(self.read()[0], [])
+        self.busy = False
+        self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
+        self.assertEqual(self.read(10), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_jobs_older_than_the_window_are_forgotten(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        state = lanes.STATE_DIR / "journal.json"
+        self.read()
+        self.say(0, -7 * 3600, "Running job: lint")
+        state.write_text(json.dumps({**json.loads(state.read_text()), "since": self.NOW + 7 * 3600}))
+        self.assertEqual(self.read(7 * 3600), ([], 0))
+        self.assertEqual([line[22:] for line in json.loads(state.read_text())["lines"][self.units[0]]], ["Running job: lint"])
+
+
 class Links(unittest.TestCase):
     def test_only_web_links_pass(self):
         self.assertEqual(lanes.web_url("https://github.com/a/b"), "https://github.com/a/b")

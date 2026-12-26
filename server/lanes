@@ -134,26 +134,74 @@ def running_job(events: list) -> tuple:
     return None, None
 
 
-def run(args: list, timeout: float = 20) -> str:
+def run(args: list, timeout: float = 20, failed: str | None = "") -> str:
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return failed
 
 
-def systemd_runners() -> list:
+def journal_lines(units: list, now: float) -> dict:
+    """{unit: the job lines its runner printed in the last 7 hours}. Reading 7 hours of journal for every runner is the
+    dearest thing the agent does, so it keeps what it read: a pass asks only for what came after the last line it saw,
+    for all runners at once. Every hour, and when the runners change, it reads the 7 hours again."""
+    state, hours = STATE_DIR / "journal.json", RECENT_S // 3600 + 1
+    try:
+        kept = json.loads(state.read_text())
+        known = list(kept["lines"]) == units and 0 <= now - kept["since"] < 3600 and bool(kept["cursor"])
+    except (OSError, ValueError, KeyError, TypeError):
+        known = False
+    if known:
+        lines, cursor = kept["lines"], kept["cursor"]
+        for row in run(["journalctl", "--no-pager", "-q", "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_UNIT",
+                        "--after-cursor", cursor, *(f"_SYSTEMD_UNIT={unit}" for unit in units)]).splitlines():
+            try:
+                entry = json.loads(row)
+                unit, line, cursor = entry["_SYSTEMD_UNIT"], entry["MESSAGE"], entry["__CURSOR"]
+            except (ValueError, KeyError):
+                continue
+            if isinstance(line, list):          # how journalctl writes a line with unprintable bytes in it
+                line = bytes(line).decode("utf-8", "replace")
+            # A line printed while the 7 hours were being read is in both reads.
+            if isinstance(line, str) and LOG_LINE.search(line.rstrip()) and line not in lines[unit]:
+                lines[unit].append(line)
+        if cursor == kept["cursor"]:
+            state = None                        # nothing new to save
+    else:
+        kept, lines = {"since": now}, {}
+        cursor = run(["journalctl", "--no-pager", "-q", "-n", "1", "-o", "cat", "--show-cursor"]).rpartition("-- cursor: ")[2].strip()
+        for unit in units:
+            printed = run(["journalctl", "--no-pager", "-o", "cat", "-u", unit, "--since", f"-{hours}h"], failed=None)
+            lines[unit] = [line for line in (printed or "").splitlines() if LOG_LINE.search(line.rstrip())]
+            if printed is None:                 # it took too long: keep nothing, and read it all again on the next pass
+                state = None
+    oldest = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(now - hours * 3600))
+    lines = {unit: [line for line in said if LOG_LINE.search(line.rstrip())[1] >= oldest] for unit, said in lines.items()}
+    if state:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            new = STATE_DIR / f"journal.json.{os.getpid()}"
+            new.write_text(json.dumps({**kept, "cursor": cursor, "lines": lines}))
+            new.replace(state)
+        except OSError:
+            pass
+    return lines
+
+
+def systemd_runners(now: float) -> list:
     """(name, folder, log lines) for GitHub runners installed as systemd services (`svc.sh install` on Linux names
     them actions.runner.*). Their output is in the system journal."""
-    found = []
     units = [line.split()[0] for line in run(["systemctl", "list-units", "--all", "--plain", "--no-legend",
                                               "actions.runner.*.service"]).splitlines() if line.strip()]
-    for unit in units:
-        folder = run(["systemctl", "show", "-P", "WorkingDirectory", unit], 10).strip()
-        if folder:
-            lines = run(["journalctl", "--no-pager", "-o", "cat", "-u", unit,
-                         "--since", f"-{RECENT_S // 3600 + 1}h"]).splitlines()
-            found.append((unit.removeprefix("actions.runner.").removesuffix(".service"), folder, lines))
-    return found
+    if not units:
+        return []
+    folders = {}
+    for about in run(["systemctl", "show", "-p", "Id,WorkingDirectory", *units], 10).split("\n\n"):
+        facts = dict(line.split("=", 1) for line in about.splitlines() if "=" in line)
+        folders[facts.get("Id")] = facts.get("WorkingDirectory", "").strip()
+    units = [unit for unit in units if folders.get(unit)]
+    lines = journal_lines(units, now) if units else {}
+    return [(unit.removeprefix("actions.runner.").removesuffix(".service"), folders[unit], lines[unit]) for unit in units]
 
 
 def launchd_runners() -> list:
@@ -182,7 +230,7 @@ def launchd_runners() -> list:
 
 def runner_services(now: float) -> tuple:
     """Jobs from GitHub runners installed as services."""
-    found = launchd_runners() if sys.platform == "darwin" else systemd_runners()
+    found = launchd_runners() if sys.platform == "darwin" else systemd_runners(now)
     workers = [line for line in run(["ps", "axww", "-o", "command="]).splitlines() if "Runner.Worker" in line]
     jobs, recent = [], []
     for service, folder, lines in found:
