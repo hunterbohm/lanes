@@ -27,6 +27,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -373,9 +374,13 @@ def usage_linux() -> tuple:
     busy, total, uptime, procs = linux_ticks()
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        (STATE_DIR / "cpu.json.new").write_text(json.dumps({"t": now, "busy": busy, "total": total, "uptime": uptime,
-                                                            "procs": procs}))
-        (STATE_DIR / "cpu.json.new").replace(state)
+        handle, temp = tempfile.mkstemp(prefix="cpu.json.", dir=STATE_DIR)      # its own: two agents can run at once
+        try:
+            with open(handle, "w") as out:
+                out.write(json.dumps({"t": now, "busy": busy, "total": total, "uptime": uptime, "procs": procs}))
+            os.replace(temp, state)
+        except OSError:
+            os.unlink(temp)
     except OSError:
         pass
     cpu = round(100 * (busy - last["busy"]) / max(1, total - last["total"]), 1)

@@ -397,6 +397,28 @@ class MachineUsage(unittest.TestCase):
         self.assertEqual([(t["pid"], t["cpu"]) for t in top], [(13, 80), (10, 50), (11, 20)])
         self.assertEqual(top[0]["name"], "python3 job13.py")
 
+    def test_two_agents_at_once_do_not_share_a_file(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)), \
+                mock.patch.object(lanes.time, "sleep"), \
+                mock.patch.object(lanes, "linux_ticks", side_effect=[(0, 0, 1.0, {})] + [(n, 10, 1.0, {}) for n in range(1, 9)]):
+            def busy():
+                return json.loads(Path(state, "cpu.json").read_text())["busy"]
+            lanes.usage_linux()
+            real, during = os.replace, []
+
+            def replace(*args):         # the other agent runs from start to end just before this one's file is put in place
+                if not during:
+                    during.append(True)
+                    lanes.usage_linux()
+                    during.append(busy())
+                real(*args)
+            with mock.patch.object(os, "replace", replace), mock.patch.object(Path, "replace", lambda *a: replace(*a)):
+                lanes.usage_linux()
+            self.assertEqual((during[1], busy()), (3, 2))
+            with mock.patch.object(os, "replace", side_effect=OSError), mock.patch.object(Path, "replace", side_effect=OSError):
+                lanes.usage_linux()
+            self.assertEqual(os.listdir(state), ["cpu.json"])
+
     def test_nvidia_gpus_are_read(self):
         if not hasattr(lanes, "gpus"):
             self.fail("the agent reads no GPUs")
