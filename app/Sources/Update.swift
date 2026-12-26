@@ -168,14 +168,17 @@ enum Updater {
         return URLSession(configuration: configuration)
     }
 
-    /// Asks GitHub for the latest release; nil when it is not newer or the answer is unusable.
-    static func check(_ channel: UpdateChannel) async -> Release? {
+    /// Asks GitHub for the latest release; nil when it is not newer or the answer is unusable. Throws when there is no
+    /// answer, which says nothing about whether this copy is up to date.
+    static func check(_ channel: UpdateChannel) async throws -> Release? {
         var request = URLRequest(url: UpdateChannel.latestURL)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Lanes", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await session().data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
-              data.count < (1 << 20) else { return nil }
-        return channel.offer(from: data)
+        let (data, response) = try await session().data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 { return nil }     // no release yet
+        guard status == 200 else { throw UpdateError(description: "GitHub answered with HTTP \(status)") }
+        return data.count < (1 << 20) ? channel.offer(from: data) : nil
     }
 
     /// Downloads `release` and returns the unpacked app, once it passes every check. Throws what failed.
