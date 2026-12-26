@@ -908,6 +908,19 @@ def _ext_kind(url: str) -> str | None:
     return None
 
 
+def media_src(norm_url: str) -> str:
+    return f"/media?url={urllib.parse.quote(norm_url, safe='')}"
+
+
+def is_media_type(content_type: str, url: str) -> bool:
+    """Whether an answer is an image or a video. GitHub calls a video in a repository an octet-stream, so for that one
+    the link's ending decides."""
+    kind = content_type.split(";")[0].strip().lower()
+    if kind == "application/octet-stream":
+        return _ext_kind(url) is not None
+    return kind.startswith(("image/", "video/")) and kind not in UNSAFE_MEDIA_TYPES
+
+
 def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_kind=None) -> list[dict]:
     """Extract allowlisted proof videos and images from a PR body and its comments."""
     found: dict[str, dict] = {}
@@ -942,7 +955,7 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
         found[norm] = {
             "kind": kind,
             "label": nice_label,
-            "src": f"/media?url={urllib.parse.quote(norm, safe='')}",
+            "src": media_src(norm),
             "original_url": cleaned_url,
             "source": source,
         }
@@ -1110,6 +1123,7 @@ class PullRequestPoller:
         self._owner_cache: dict[str, list[dict]] = {}
         self._good_at: dict[str, int] = {}          # owner -> when its list was last read
         self._errors: list[str] = []                # what went wrong in this pass
+        self._listed_media: set[str] = set()        # the `src` of every proof image and video in the list
         self.summary: dict | None = (
             {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": None}
             if self.owners else None
@@ -1170,6 +1184,18 @@ class PullRequestPoller:
             except OSError:
                 return 502, {"Content-Type": "text/plain"}, None
         return 502, {"Content-Type": "text/plain"}, None
+
+    def serve_media(self, url: str, range_header: str | None = None, head: bool = False):
+        """What `/media` answers: only the proof images and videos of listed pull requests."""
+        refused = 403, {"Content-Type": "text/plain"}, None
+        norm = is_allowed_media_url(url, self.owners)
+        if not norm or media_src(norm) not in self._listed_media:
+            return refused
+        status, headers, resp = self.open_media_upstream(norm, range_header, head)
+        if resp is not None and not is_media_type(next((v for k, v in headers.items() if k.lower() == "content-type"), ""), norm):
+            resp.close()
+            return refused
+        return status, headers, resp
 
     def probe_media_kind(self, norm_url: str) -> str | None:
         """What GitHub says an attachment is, or None when it doesn't answer."""
@@ -1378,6 +1404,7 @@ class PullRequestPoller:
             if pr["merge_ready"]:
                 r["merge_ready"] += 1
         repos = sorted(by_repo.values(), key=lambda r: (-r["count"], r["name"].lower()))
+        self._listed_media = {m["src"] for pr in prs for m in pr["media"]}
         err_msg = "; ".join(errors) or None
         updated = min(self._good_at.values(), default=0)        # an owner that failed still shows its last list, so say how old
         self.summary = {
@@ -1777,7 +1804,7 @@ def hub(path: str | None) -> None:
         if prs is None:
             return 404, {"Content-Type": "text/plain"}, None
         url = (query.get("url") or [""])[0]
-        return prs.open_media_upstream(url, range_header=range_header, head=head)
+        return prs.serve_media(url, range_header=range_header, head=head)
 
     serve(
         lambda: lanes.body,

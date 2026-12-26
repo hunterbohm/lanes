@@ -1098,6 +1098,33 @@ class PullRequestsAndMedia(unittest.TestCase):
         pr, = json.loads(poller.body)["prs"]
         self.assertEqual([m["kind"] for m in pr["media"]], ["image"])
 
+    def test_media_serves_only_proof_of_listed_pull_requests(self):
+        shot, clip = "https://github.com/user-attachments/assets/shot-abcdef", "https://github.com/alice/app/blob/main/clip.mp4"
+        types = {"shot-abcdef": "image/png", "clip.mp4": "application/octet-stream", "page.png": "text/plain; charset=utf-8", "draw.png": "image/svg+xml"}
+        opened = []
+
+        def upstream(req, timeout=15):
+            opened.append(mock.Mock(status=200, headers={"Content-Type": types[req.full_url.rsplit("/", 1)[1]]}))
+            return opened[-1]
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        raw = "https://raw.githubusercontent.com/alice/app/main"
+        with mock.patch.object(lanes._NO_REDIRECT_OPENER, "open", side_effect=upstream):
+            self.assertEqual(poller.serve_media(shot)[0], 403)                          # nothing is listed yet
+            body = self.poll(poller, self.answer(self.pr(1, f"![shot]({shot}) {clip} {raw}/page.png {raw}/draw.png")))
+            for link, status in ((shot, 200), (clip, 200), (f"{raw}/clip.mp4", 200), (f"{raw}/page.png", 403), (f"{raw}/draw.png", 403)):
+                self.assertEqual(poller.serve_media(link)[0], status, link)
+            for item in body["prs"][0]["media"][:2]:
+                link = urllib.parse.parse_qs(urllib.parse.urlsplit(item["src"]).query)["url"][0]
+                self.assertEqual(poller.serve_media(link)[0], 200, link)
+            opened.clear()
+            for link in (f"{raw}/other.png", f"{raw}/clip.mp4/x.png", shot + "x", "https://example.com/a.png", ""):
+                self.assertEqual(poller.serve_media(link)[0], 403, link)
+            self.assertEqual(opened, [])
+            self.poll(poller, urllib.error.HTTPError("https://x", 502, "Bad Gateway", {}, None))
+            self.assertEqual(poller.serve_media(shot)[0], 200)                          # the last list still shows
+            self.poll(poller, self.answer())
+            self.assertEqual(poller.serve_media(shot)[0], 403)
+
     def test_the_agent_does_not_load_a_thread_pool(self):
         """The agent starts every 5 seconds on every machine, and concurrent.futures brings in logging."""
         code = "import runpy, sys; runpy.run_path(sys.argv[1]); print('logging' in sys.modules)"
