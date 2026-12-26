@@ -40,6 +40,7 @@ try:
     import tomllib
 except ImportError:      # Python before 3.11: only `lanes demo` works
     tomllib = None
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -57,6 +58,8 @@ ANSWER_S = SOURCE_S + 10         # and a machine this long to answer over SSH: a
 LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
+PROBES_AT_ONCE = 16
+PROBE_AGAIN_S = 600             # an attachment GitHub refused (deleted, or not ours to read) is asked about again after this
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
 MEDIA_CHUNK_BYTES = 65536
 SAMPLE_EVERY_S = 30              # CPU, GPU and heat samples for the sparklines, kept 2 hours
@@ -1067,6 +1070,7 @@ class PullRequestPoller:
         self._token_at = 0.0
         self._token_lock = threading.Lock()
         self._kind_cache: dict[str, str] = {}
+        self._refused: dict[str, float] = {}        # attachment -> when to ask about it again
         self._owner_cache: dict[str, list[dict]] = {}
         self.summary: dict | None = (
             {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": int(time.time()), "error": None}
@@ -1133,6 +1137,8 @@ class PullRequestPoller:
         cached = self._kind_cache.get(norm_url)
         if cached:
             return cached
+        if time.time() < self._refused.get(norm_url, 0):
+            return "video"
         status, headers, resp = self.open_media_upstream(norm_url, range_header="bytes=0-0")
         if resp is not None:
             resp.close()
@@ -1145,7 +1151,19 @@ class PullRequestPoller:
             kind = "image" if ct.startswith("image/") else "video"
             self._kind_cache[norm_url] = kind
             return kind
+        if 400 <= status < 500:
+            self._refused[norm_url] = time.time() + PROBE_AGAIN_S
         return "video"
+
+    def probe_new_media(self, nodes: list[dict]) -> None:
+        """Learn what every new attachment is, many at a time, before the PRs are read one by one. A link says neither
+        image nor video, and asking takes two requests: in turn, a hub's first 100 PRs took a minute to appear."""
+        links: dict[str, None] = {}
+        for node in nodes:
+            extract_pr_media(str(node.get("body") or ""), ((node.get("comments") or {}).get("nodes")) or [], self.owners,
+                             probe_kind=lambda url: links.setdefault(url) or "video")
+        with ThreadPoolExecutor(PROBES_AT_ONCE) as pool:
+            list(pool.map(self.probe_media_kind, links))
 
     def _query_owner_page(self, owner: str, limit: int, token: str, after: str | None = None) -> tuple[list[dict], str | None]:
         q = f"is:pr is:open user:{owner} sort:updated-desc"
@@ -1257,11 +1275,10 @@ class PullRequestPoller:
         errors = []
         for owner in self.owners:
             try:
-                nodes = self._query_owner(owner, per_owner, token)
-                self._owner_cache[owner] = [
-                    self.normalize_pr(node) for node in nodes
-                    if not self._is_excluded_repo(node["repository"]["nameWithOwner"])
-                ]
+                nodes = [node for node in self._query_owner(owner, per_owner, token)
+                         if not self._is_excluded_repo(node["repository"]["nameWithOwner"])]
+                self.probe_new_media(nodes)
+                self._owner_cache[owner] = [self.normalize_pr(node) for node in nodes]
             except urllib.error.HTTPError as err:
                 if err.code == 401:
                     token = self.get_token(force=True)

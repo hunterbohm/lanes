@@ -930,6 +930,43 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertNotIn("Authorization", seen_headers[1][1])
         self.assertEqual(seen_headers[1][1].get("Range"), "bytes=0-3")
 
+    def poller_with(self, links, open_media):
+        body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller._token, poller._token_at = "tok", time.time()
+        poller._query_owner = lambda *a: [{"number": 1, "body": body, "repository": {"nameWithOwner": "alice/app"}}]
+        poller.open_media_upstream = open_media
+        return poller
+
+    def test_new_attachments_are_looked_up_together(self):
+        together = threading.Barrier(4)
+
+        def open_media(url, range_header=None, head=False):
+            together.wait(2)            # one at a time, the first never gets past here
+            return 206, {"Content-Type": "image/png" if "still" in url else "video/mp4"}, None
+        poller = self.poller_with([f"still-{i}-abcdef" for i in range(2)] + [f"moving-{i}-abcdef" for i in range(2)], open_media)
+        with mock.patch("sys.stderr"):
+            poller.refresh()
+        pr, = json.loads(poller.body)["prs"]
+        self.assertEqual([m["kind"] for m in pr["media"]], ["video", "video", "image", "image"])
+
+    def test_a_refused_attachment_is_not_asked_about_every_pass(self):
+        asked = []
+
+        def open_media(url, range_header=None, head=False):
+            asked.append(url)
+            return (404 if "gone" in url else 502), {"Content-Type": "text/plain"}, None
+        poller = self.poller_with(["gone-abcdef", "hiccup-abcdef"], open_media)
+        for _ in range(3):
+            poller.refresh()
+        self.assertEqual(sum("gone" in url for url in asked), 1)
+        self.assertGreaterEqual(sum("hiccup" in url for url in asked), 3)       # GitHub's own trouble is retried
+        now = time.time()
+        with mock.patch.object(lanes.time, "time", return_value=now + 3600):
+            poller._token_at = now + 3600
+            poller.refresh()
+        self.assertEqual(sum("gone" in url for url in asked), 2)
+
     def test_server_serves_prs_and_media_with_sandbox_headers(self):
         self.need("PullRequestPoller")
         with socket.socket() as probe:
