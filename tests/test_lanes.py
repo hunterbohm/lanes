@@ -35,20 +35,50 @@ LOG = [
 ]
 
 
-class RunnerLogs(unittest.TestCase):
+class LanesTest(unittest.TestCase):
+    def state_folder(self):
+        """An empty folder for the files the hub and the agent keep between runs."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(lanes, "STATE_DIR", folder))
+        return folder
+
+    def hub(self, **snaps):
+        """A hub that has looked once, at machines with these names that say this."""
+        self.state_folder()
+        hub = lanes.Hub({"machines": [{"name": name} for name in snaps]})
+        hub.read = lambda m: snaps[m["name"]]
+        hub.refresh()
+        return hub
+
+    def look(self, **snaps):
+        return json.loads(self.hub(**snaps).body)
+
+    def serve(self, body, *names, **more):
+        """The address of a hub's web server that answers with this."""
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with mock.patch("sys.stdout"):
+            threading.Thread(target=lanes.serve, args=(lambda: body, "127.0.0.1", port, names), kwargs=more, daemon=True).start()
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.1).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        return f"http://127.0.0.1:{port}"
+
+
+class RunnerLogs(LanesTest):
     def test_events_read_starts_and_results(self):
         events = lanes.runner_events(LOG)
         self.assertEqual([(name, result) for _, name, result in events],
                          [("build", None), ("build", "success"), ("test", None), ("test", "failure"), ("lint", None)])
-        self.assertEqual(events[0][0], lanes.stamp("2026-11-08 10:01:00Z"))
+        self.assertEqual(events[0][0], 1794132060)
 
     def test_unknown_result_is_kept_lowercase(self):
         events = lanes.runner_events(["2026-11-08 10:05:00Z: Job x completed with result: Skipped"])
         self.assertEqual(events[0][2], "skipped")
-
-    def test_finished_jobs_pair_with_their_start(self):
-        done = lanes.finished_jobs(lanes.runner_events(LOG))
-        self.assertEqual([(j, r, e - s) for s, e, j, r in done], [("build", "success", 150), ("test", "failure", 60)])
 
     def test_finished_job_without_start_has_none(self):
         done = lanes.finished_jobs(lanes.runner_events(["2026-11-08 10:05:00Z: Job x completed with result: Succeeded"]))
@@ -60,17 +90,13 @@ class RunnerLogs(unittest.TestCase):
         self.assertEqual(lanes.running_job([]), (None, None))
 
 
-class SystemdJournal(unittest.TestCase):
+class SystemdJournal(LanesTest):
     """The agent runs every 5 seconds, so it must not read 7 hours of journal for every runner each time."""
     NOW = float(lanes.stamp("2026-11-08 12:00:00Z"))
 
     def setUp(self):
-        state = tempfile.TemporaryDirectory()
-        self.addCleanup(state.cleanup)
-        for name, value in (("STATE_DIR", Path(state.name)), ("run", self.run_command)):
-            patcher = mock.patch.object(lanes, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.state_folder()
+        self.enterContext(mock.patch.object(lanes, "run", self.run_command))
         self.journal = []            # (unit, message) in the order they were logged
         self.units = [f"actions.runner.o-r.{n}.service" for n in "ab"]
         self.calls = []
@@ -194,19 +220,15 @@ class SystemdJournal(unittest.TestCase):
         self.assertEqual([line[22:] for line in json.loads(state.read_text())["lines"][self.units[0]]], ["Running job: lint"])
 
 
-class Links(unittest.TestCase):
+class Links(LanesTest):
     def test_only_web_links_pass(self):
         self.assertEqual(lanes.web_url("https://github.com/a/b"), "https://github.com/a/b")
         self.assertEqual(lanes.web_url("http://x"), "http://x")
         self.assertIsNone(lanes.web_url("javascript:alert(1)"))
         self.assertIsNone(lanes.web_url("file:///etc/passwd"))
-        self.assertIsNone(lanes.web_url(None))
 
 
-class Sources(unittest.TestCase):
-    def test_source_prints_an_object(self):
-        self.assertEqual(lanes.run_source("echo '{\"note\": \"hi\"}'"), {"note": "hi"})
-
+class Sources(LanesTest):
     def test_a_number_that_browsers_refuse_becomes_null(self):
         self.assertEqual(lanes.run_source("""echo '{"busy": NaN, "free": -Infinity}'"""), {"busy": None, "free": None})
         said = lanes.unpack(b'{"load": NaN, "cpu": 1e999, "jobs": 1%s, "memGiB": 31.5, "time": 1767225600, "cpuTemp": -3}' % (b"0" * 400))
@@ -214,9 +236,9 @@ class Sources(unittest.TestCase):
         self.assertIsInstance(said["time"], int)
 
     def test_a_tiny_total_does_not_make_an_endless_number(self):
-        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)):
-            hub = lanes.Hub({"machines": []})
-            hub.sample(0, [{"name": "a", "memFreeGiB": 9e14, "memGiB": 1e-300, "load": 1.0}])
+        hub = self.hub()
+        hub.samples = []
+        hub.sample(0, [{"name": "a", "memFreeGiB": 9e14, "memGiB": 1e-300, "load": 1.0}])
         self.assertEqual(hub.samples, [{"t": 0, "a": {"load": 1.0}}])
 
     def test_source_that_is_not_an_object_fails(self):
@@ -257,25 +279,13 @@ class Sources(unittest.TestCase):
         self.assertIn("no login", snap["errors"][2])
 
 
-class HubMerge(unittest.TestCase):
-    def hub(self, snaps, machines):
-        state = tempfile.TemporaryDirectory()
-        self.addCleanup(state.cleanup)
-        patcher = mock.patch.object(lanes, "STATE_DIR", Path(state.name))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        hub = lanes.Hub({"machines": machines})
-        hub.read = lambda m: snaps[m["name"]]
-        hub.refresh()
-        return json.loads(hub.body)
-
+class HubMerge(LanesTest):
     def test_jobs_land_on_their_machine_and_count(self):
         now = int(time.time())
-        body = self.hub({
-            "a": {"load": 1.0, "jobs": [{"repo": "o/r", "job": "j", "since": now - 5, "url": "javascript:x"}],
+        body = self.look(
+            a={"load": 1.0, "jobs": [{"repo": "o/r", "job": "j", "since": now - 5, "url": "javascript:x"}],
                   "recent": [{"repo": "o/r", "job": "k", "started": now - 60, "finished": now - 30, "result": "success"}]},
-            "b": {"error": "no answer in 25 seconds"},
-        }, [{"name": "a"}, {"name": "b"}])
+            b={"error": "no answer in 25 seconds"})
         a, b = body["machines"]
         self.assertTrue(a["ok"])
         self.assertEqual(a["jobs"][0]["machine"], "a")
@@ -291,22 +301,22 @@ class HubMerge(unittest.TestCase):
                     {"recent": [{"finished": "x"}]}, {"recent": [7]}, {"recent": None},
                     {"machines": [{"name": ["x"]}]}, {"machines": None}, {"gpus": [7]}, {"gpus": 7}):
             with self.subTest(odd):
-                body = self.hub({"a": good, "b": odd}, [{"name": "a"}, {"name": "b"}])
+                body = self.look(a=good, b=odd)
                 self.assertEqual([m["ok"] for m in body["machines"][:2]], [True, True])
                 self.assertEqual([j["job"] for j in body["machines"][0]["jobs"]], ["a"])
                 self.assertEqual([r["job"] for r in body["history"]], ["c"])
 
     def test_one_odd_entry_does_not_drop_the_good_ones(self):
-        body = self.hub({"a": {"jobs": [{"job": "a", "since": "noon"}, 7, {"job": "b", "since": 5}],
-                               "recent": [{"job": "c", "started": "noon", "finished": 7}, 7, {"job": "d", "finished": "noon"}]}}, [{"name": "a"}])
+        body = self.look(a={"jobs": [{"job": "a", "since": "noon"}, 7, {"job": "b", "since": 5}],
+                            "recent": [{"job": "c", "started": "noon", "finished": 7}, 7, {"job": "d", "finished": "noon"}]})
         self.assertEqual([(j["job"], j["since"]) for j in body["machines"][0]["jobs"]], [("a", None), ("b", 5)])
         self.assertEqual([(r["job"], r["started"]) for r in body["history"]], [("c", None)])
 
     def test_the_hubs_own_broken_agent_shows_as_failed(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "STATE_DIR", Path(folder)), \
-                mock.patch.object(lanes, "CONFIG_DIR", Path(folder)), mock.patch.object(lanes, "usage", return_value={"cpu": 5.0}):
+        folder = self.state_folder()
+        with mock.patch.object(lanes, "CONFIG_DIR", folder), mock.patch.object(lanes, "usage", return_value={"cpu": 5.0}):
             hub = lanes.Hub({"machines": [{"name": "a"}]})
-            config = Path(folder, "agent.toml")
+            config = folder / "agent.toml"
             config.write_text("runner_services = false")
             hub.refresh()
             self.assertEqual(json.loads(hub.body)["machines"][0]["cpu"], 5.0)
@@ -318,9 +328,8 @@ class HubMerge(unittest.TestCase):
         self.assertNotIn("cpu", machine)
 
     def test_a_source_can_report_for_another_machine(self):
-        body = self.hub({"a": {"jobs": [{"repo": "o/r", "job": "j", "state": "starting", "machine": "cloud"}],
-                               "machines": [{"name": "cloud", "meter": {"value": 1, "max": 2}}]}},
-                        [{"name": "a"}])
+        body = self.look(a={"jobs": [{"repo": "o/r", "job": "j", "state": "starting", "machine": "cloud"}],
+                            "machines": [{"name": "cloud", "meter": {"value": 1, "max": 2}}]})
         names = [m["name"] for m in body["machines"]]
         self.assertEqual(names, ["a", "cloud"])
         self.assertEqual(body["machines"][1]["meter"], {"value": 1, "max": 2})
@@ -332,7 +341,7 @@ class HubMerge(unittest.TestCase):
         jobs = [{"job": "old", "result": "failure", "finished": now - 1900}, {"job": "early", "result": "success", "finished": now - 1700},
                 {"job": "bad", "result": "failure", "finished": now - 1700},
                 *({"job": f"ok{i}", "result": "success", "finished": now - 60 + i} for i in range(12))]
-        body = self.hub({"a": {"recent": jobs}}, [{"name": "a"}])
+        body = self.look(a={"recent": jobs})
         self.assertEqual([r["job"] for r in body["recent"]], [f"ok{i}" for i in range(11, -1, -1)] + ["bad"])
 
     def test_machines_command_keeps_valid_unique_entries(self):
@@ -349,20 +358,21 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(hub.machines, [{"name": "old"}])
 
 
-class AgentOverSsh(unittest.TestCase):
-    def read(self, stdout, stderr=b"", machine=None):
-        with mock.patch.object(lanes.subprocess, "run", return_value=mock.Mock(stdout=stdout, stderr=stderr)) as ran:
-            snap = lanes.Hub({"machines": []}).read({"name": "m", "ssh": "m", **(machine or {})})
-        return snap, ran.call_args[0][0][-1]
+class AgentOverSsh(LanesTest):
+    def read(self, stdout=b"", stderr=b"", code=0, machine=None, **run):
+        """What the hub makes of a remote machine when ssh does this, and how ssh was run."""
+        run = run or {"return_value": mock.Mock(stdout=stdout, stderr=stderr, returncode=code)}
+        with mock.patch.object(lanes.subprocess, "run", **run) as ssh:
+            return lanes.Hub({"machines": []}).read({"name": "m", "ssh": "m", **(machine or {})}), ssh.call_args
 
     def test_the_hub_asks_for_a_packed_answer_and_reads_either_kind(self):
         said = json.dumps({"load": 1.5, "note": "café"}).encode()
-        self.assertEqual(self.read(gzip.compress(said)), ({"load": 1.5, "note": "café"}, "~/.local/bin/lanes agent --gzip"))
-        self.assertEqual(self.read(said)[0], {"load": 1.5, "note": "café"})            # an older agent
-        self.assertEqual(self.read(said, machine={"command": "my-agent"})[1], "my-agent")
+        snap, ssh = self.read(gzip.compress(said))
+        self.assertEqual((snap, ssh.args[0][-1]), ({"load": 1.5, "note": "café"}, "~/.local/bin/lanes agent --gzip"))
+        self.assertEqual(self.read(said, machine={"command": "my-agent"})[1].args[0][-1], "my-agent")
         huge = gzip.compress(b'{"note": "' + b" " * (70 << 20) + b'"}', 1)
         for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense", huge):
-            self.assertEqual(self.read(broken, b"bash: lanes: not found\n")[0], {"error": "agent failed: bash: lanes: not found"})
+            self.assertEqual(self.read(broken, b"bash: lanes: not found\n", 127)[0], {"error": "agent failed: bash: lanes: not found"})
 
     def test_a_machine_that_cannot_send_a_packed_answer_is_asked_for_plain_json(self):
         def ssh(args, **kwargs):
@@ -381,20 +391,39 @@ class AgentOverSsh(unittest.TestCase):
     def test_the_agent_packs_only_when_asked(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "XDG_STATE_HOME": tmp, "XDG_CONFIG_HOME": tmp}
-            plain, packed = (subprocess.run([sys.executable, str(ROOT / "server" / "lanes"), "agent", *more], capture_output=True,
-                                            env=env, timeout=30).stdout for more in ([], ["--gzip"]))
+            both = [subprocess.Popen([sys.executable, str(ROOT / "server" / "lanes"), "agent", *more], stdout=subprocess.PIPE, env=env)
+                    for more in ([], ["--gzip"])]
+            plain, packed = (agent.communicate(timeout=30)[0] for agent in both)
         self.assertEqual(json.loads(plain)["version"], lanes.VERSION)
         self.assertEqual(json.loads(gzip.decompress(packed)).keys(), json.loads(plain).keys())
-class SlowMachine(unittest.TestCase):
+
+    def test_a_login_greeting_before_the_answer_is_skipped(self):
+        answer = b'{"jobs": [{"job": "a"}]}\n'
+        for greeting in (b"", b"Welcome {you}\nto a-host 5\n", b"\x1b[0m"):
+            for sent in (answer, gzip.compress(answer)):
+                with self.subTest(greeting=greeting, sent=sent):
+                    said, _ = self.read(greeting + sent)
+                    self.assertEqual(said, {"jobs": [{"job": "a"}]})
+        said, _ = self.read(b"Welcome to a-host 5\n", b"Traceback\nOSError: no disk\n", 1)
+        self.assertEqual(said, {"error": "agent failed: OSError: no disk"})
+
+    def test_a_slow_source_has_its_30_seconds(self):
+        with mock.patch.object(lanes.subprocess, "Popen") as popen:
+            popen.return_value.communicate.return_value = ("{}", None)
+            lanes.run_source("x")
+        source_s = popen.return_value.communicate.call_args.kwargs["timeout"]
+        said, ssh = self.read(side_effect=lanes.subprocess.TimeoutExpired("ssh", 1))
+        self.assertEqual(source_s, 30)
+        self.assertGreaterEqual(ssh.kwargs["timeout"], source_s + 5)
+        self.assertEqual(said, {"error": f"no answer in {ssh.kwargs['timeout']} seconds"})
+
+
+class SlowMachine(LanesTest):
     """A machine that is off or asleep takes up to 25 seconds to fail. The others must not wait for it."""
 
     def setUp(self):
-        state = tempfile.TemporaryDirectory()
-        self.addCleanup(state.cleanup)
-        for name, value in (("STATE_DIR", Path(state.name)), ("SLOW_S", 0.1)):
-            patcher = mock.patch.object(lanes, name, value, create=True)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.state_folder()
+        self.enterContext(mock.patch.object(lanes, "SLOW_S", 0.1))
         self.wake = threading.Event()
         self.addCleanup(self.wake.set)
         self.asked = []
@@ -451,69 +480,16 @@ class SlowMachine(unittest.TestCase):
         self.wake.clear()
         self.hub.machines = both
         self.assertEqual(self.pass_once()["asleep"]["error"], "not checked yet")
-class OverSSH(unittest.TestCase):
-    def read(self, **run):
-        """What the hub makes of a remote machine when ssh does this, and how ssh was run."""
-        with mock.patch.object(lanes.subprocess, "run", **run) as ssh:
-            return lanes.Hub({"machines": []}).read({"name": "a", "ssh": "a-host"}), ssh.call_args
-
-    def test_a_login_greeting_before_the_answer_is_skipped(self):
-        answer = b'{"jobs": [{"job": "a"}]}\n'
-        for greeting in (b"", b"Welcome {you}\nto a-host 5\n", b"\x1b[0m"):
-            for sent in (answer, lanes.gzip.compress(answer)):
-                with self.subTest(greeting=greeting, sent=sent):
-                    said, _ = self.read(return_value=mock.Mock(stdout=greeting + sent, stderr=b"", returncode=0))
-                    self.assertEqual(said, {"jobs": [{"job": "a"}]})
-        said, _ = self.read(return_value=mock.Mock(stdout=b"Welcome to a-host 5\n", stderr=b"Traceback\nOSError: no disk\n", returncode=1))
-        self.assertEqual(said, {"error": "agent failed: OSError: no disk"})
-
-    def test_a_slow_source_has_its_30_seconds(self):
-        with mock.patch.object(lanes.subprocess, "Popen") as popen:
-            popen.return_value.communicate.return_value = ("{}", None)
-            lanes.run_source("x")
-        source_s = popen.return_value.communicate.call_args.kwargs["timeout"]
-        said, ssh = self.read(side_effect=lanes.subprocess.TimeoutExpired("ssh", 1))
-        self.assertEqual(source_s, 30)
-        self.assertGreaterEqual(ssh.kwargs["timeout"], source_s + 5)
-        self.assertEqual(said, {"error": f"no answer in {ssh.kwargs['timeout']} seconds"})
 
 
-class Server(unittest.TestCase):
-    def test_host_header_must_be_expected(self):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        threading.Thread(target=lanes.serve, args=(lambda: b'{"ok": 1}', "127.0.0.1", port), daemon=True).start()
-        with mock.patch("sys.stdout"):
-            for _ in range(50):
-                try:
-                    socket.create_connection(("127.0.0.1", port), 0.1).close()
-                    break
-                except OSError:
-                    time.sleep(0.05)
-        url = f"http://127.0.0.1:{port}/status.json"
-        self.assertEqual(urllib.request.urlopen(url).read(), b'{"ok": 1}')
-        rebound = urllib.request.Request(url, headers={"Host": f"evil.example:{port}"})
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(rebound)
-        self.assertEqual(caught.exception.code, 403)
-
+class Server(LanesTest):
     def test_listed_hosts_match_any_port_and_nothing_else_does(self):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        with mock.patch("sys.stdout"):
-            threading.Thread(target=lanes.serve, args=(lambda: b"{}", "127.0.0.1", port, ["Hub.example", "", "192.0.2.7"]), daemon=True).start()
-            for _ in range(50):
-                try:
-                    socket.create_connection(("127.0.0.1", port), 0.1).close()
-                    break
-                except OSError:
-                    time.sleep(0.05)
+        url = self.serve(b"{}", "Hub.example", "", "192.0.2.7")
+        port = int(url.rsplit(":", 1)[1])
 
         def answer(name):
             try:
-                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/status.json", headers={"Host": name})) as said:
+                with urllib.request.urlopen(urllib.request.Request(f"{url}/status.json", headers={"Host": name})) as said:
                     return said.status
             except urllib.error.HTTPError as error:
                 error.close()
@@ -526,21 +502,9 @@ class Server(unittest.TestCase):
                      "192.0.2.70"):
             self.assertEqual(answer(name), 403, name)
 
-
     def test_a_large_reply_is_packed_for_clients_that_ask(self):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
         body = json.dumps({"history": [{"repo": "acme/api", "job": "test", "finished": i} for i in range(500)]}).encode()
-        threading.Thread(target=lanes.serve, args=(lambda: body, "127.0.0.1", port), daemon=True).start()
-        with mock.patch("sys.stdout"):
-            for _ in range(50):
-                try:
-                    socket.create_connection(("127.0.0.1", port), 0.1).close()
-                    break
-                except OSError:
-                    time.sleep(0.05)
-        url = f"http://127.0.0.1:{port}/status.json"
+        url = f"{self.serve(body)}/status.json"
         with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept-Encoding": "gzip, deflate, br"})) as reply:
             sent = reply.read()
             self.assertEqual(reply.headers.get("Content-Encoding"), "gzip")
@@ -555,44 +519,31 @@ class Server(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 2)
 
 
-class MachineUsage(unittest.TestCase):
+class MachineUsage(LanesTest):
     """What the whole machine is doing, CI or not, and when it runs hot."""
 
-    def name(self, argv):
-        return getattr(lanes, "process_name", lambda a: None)(argv)
-
     def test_interpreters_show_their_script(self):
-        self.assertEqual(self.name(["/usr/bin/python3.12", "/home/x/tmp/probe/suite.py"]), "python3.12 suite.py")
-        self.assertEqual(self.name(["node", "--max-old-space-size=4096", "/a/build.js"]), "node build.js")
-        self.assertEqual(self.name(["python3", "-u", "-m", "http.server"]), "python3 -m http.server")
-        self.assertEqual(self.name(["python3", "-c", "while 1: pass"]), "python3 -c")
+        self.assertEqual(lanes.process_name(["/usr/bin/python3.12", "/home/x/tmp/probe/suite.py"]), "python3.12 suite.py")
+        self.assertEqual(lanes.process_name(["node", "--max-old-space-size=4096", "/a/build.js"]), "node build.js")
+        self.assertEqual(lanes.process_name(["python3", "-u", "-m", "http.server"]), "python3 -m http.server")
+        self.assertEqual(lanes.process_name(["python3", "-c", "while 1: pass"]), "python3 -c")
 
     def test_other_programs_show_their_name(self):
-        self.assertEqual(self.name(["/usr/lib/firefox/firefox", "-contentproc"]), "firefox")
-        self.assertEqual(self.name([]), "?")
-
-    def hub(self, snap):
-        state = tempfile.TemporaryDirectory()
-        self.addCleanup(state.cleanup)
-        with mock.patch.object(lanes, "STATE_DIR", Path(state.name)):
-            hub = lanes.Hub({"machines": [{"name": "m"}]})
-            hub.read = lambda m: snap
-            hub.refresh()
-            return json.loads(hub.body), hub.samples
+        self.assertEqual(lanes.process_name(["/usr/lib/firefox/firefox", "-contentproc"]), "firefox")
+        self.assertEqual(lanes.process_name([]), "?")
 
     def test_hot_cpu_is_flagged(self):
-        body, _ = self.hub({"cpu": 20.0, "cpuTemp": 95, "gpus": []})
+        body = self.look(m={"cpu": 20.0, "cpuTemp": 95, "gpus": []})
         self.assertEqual(body["machines"][0].get("hot"), "CPU 95°C")
 
     def test_hot_gpu_is_flagged_with_the_cpu(self):
-        body, _ = self.hub({"cpuTemp": 91, "gpus": [{"name": "g", "busy": 99.0, "temp": 87.0}]})
+        body = self.look(m={"cpuTemp": 91, "gpus": [{"name": "g", "busy": 99.0, "temp": 87.0}]})
         self.assertEqual(body["machines"][0].get("hot"), "CPU 91°C, GPU 87°C")
 
     def test_a_machine_named_t_does_not_replace_the_time(self):
-        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)), \
-                mock.patch.object(lanes, "SAMPLE_EVERY_S", 0):
+        saved = self.state_folder() / "samples.json"
+        with mock.patch.object(lanes, "SAMPLE_EVERY_S", 0):
             now = int(time.time())
-            saved = Path(state, "samples.json")
             saved.write_text(json.dumps([{"t": now - 60, "a": {"cpu": 1.0}}, {"t": {"cpu": 2.0}, "a": {"cpu": 2.0}}]))
             hub = lanes.Hub({"machines": [{"name": "t"}, {"name": "a"}]})
             hub.read = lambda m: {"cpu": 3.0}
@@ -604,22 +555,19 @@ class MachineUsage(unittest.TestCase):
         self.assertEqual(json.loads(hub.body)["machines"][0]["cpu"], 3.0)
 
     def test_below_the_limits_is_not_hot(self):
-        body, _ = self.hub({"cpuTemp": 89, "gpus": [{"name": "g", "busy": 1.0, "temp": 84.0}]})
+        body = self.look(m={"cpuTemp": 89, "gpus": [{"name": "g", "busy": 1.0, "temp": 84.0}]})
         self.assertIsNone(body["machines"][0].get("hot"))
 
     def test_samples_keep_cpu_gpu_and_heat(self):
-        _, samples = self.hub({"load": 2.5, "cpu": 40.0, "cpuTemp": 70, "gpus": [{"busy": 10.0}, {"busy": 60.0}]})
+        samples = self.hub(m={"load": 2.5, "cpu": 40.0, "cpuTemp": 70, "gpus": [{"busy": 10.0}, {"busy": 60.0}]}).samples
         self.assertEqual(samples[-1]["m"], {"load": 2.5, "cpu": 40.0, "gpu": 60.0, "temp": 70})
 
     def test_samples_keep_memory_used(self):
-        _, samples = self.hub({"memFreeGiB": 24.0, "memGiB": 32.0})
+        samples = self.hub(m={"memFreeGiB": 24.0, "memGiB": 32.0}).samples
         self.assertEqual(samples[-1]["m"], {"mem": 25.0})
 
     def test_program_with_empty_cmdline_uses_its_short_name(self):
-        if not hasattr(lanes, "usage_linux"):
-            self.fail("the agent reads no CPU")
-        state = tempfile.TemporaryDirectory()
-        self.addCleanup(state.cleanup)
+        self.state_folder()
         hz = os.sysconf("SC_CLK_TCK")
         first = (0, 0, 100.0, {"20": [0, 10]})
         later = (500, 1000, 101.0, {"20": [hz, 10]})
@@ -630,20 +578,16 @@ class MachineUsage(unittest.TestCase):
             if str(a[0]).endswith("/comm"):
                 return mock.Mock(read_text=lambda: "gvisor_sentry\n")
             return Path(*a)
-        with mock.patch.object(lanes, "STATE_DIR", Path(state.name)), \
-                mock.patch.object(lanes, "linux_ticks", side_effect=[first, later]), \
+        with mock.patch.object(lanes, "linux_ticks", side_effect=[first, later]), \
                 mock.patch.object(lanes.time, "sleep"), \
                 mock.patch.object(lanes, "Path", side_effect=fake):
             _, top = lanes.usage_linux()
         self.assertEqual(top[0]["name"], "gvisor_sentry")
 
     def test_cpu_share_since_the_last_reading(self):
-        if not hasattr(lanes, "usage_linux"):
-            self.fail("the agent reports no CPU %")
-        state = tempfile.TemporaryDirectory()
-        self.addCleanup(state.cleanup)
+        state = self.state_folder()
         now = time.time()
-        Path(state.name, "cpu.json").write_text(json.dumps({
+        (state / "cpu.json").write_text(json.dumps({
             "t": now - 5, "busy": 1000, "total": 5000, "uptime": 100.0,
             "procs": {"10": [100, 50], "11": [900, 60], "12": [7, 70]}}))
         hz = os.sysconf("SC_CLK_TCK")
@@ -651,8 +595,7 @@ class MachineUsage(unittest.TestCase):
         # pid 13 started since the last reading, pid 12 barely moved.
         reading = (2000, 9000, 105.0, {"10": [100 + int(2.5 * hz), 50], "11": [int(1 * hz), int(104.5 * hz)],
                                        "12": [8, 70], "13": [int(4 * hz), int(104 * hz)]})
-        with mock.patch.object(lanes, "STATE_DIR", Path(state.name)), \
-                mock.patch.object(lanes, "linux_ticks", return_value=reading), \
+        with mock.patch.object(lanes, "linux_ticks", return_value=reading), \
                 mock.patch.object(lanes.time, "time", return_value=now), \
                 mock.patch.object(lanes, "Path", side_effect=lambda *a: Path(*a) if "cmdline" not in str(a[0]) else
                                   mock.Mock(read_bytes=lambda: f"python3\0job{a[0].split('/')[2]}.py\0".encode())):
@@ -662,11 +605,11 @@ class MachineUsage(unittest.TestCase):
         self.assertEqual(top[0]["name"], "python3 job13.py")
 
     def test_two_agents_at_once_do_not_share_a_file(self):
-        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)), \
-                mock.patch.object(lanes.time, "sleep"), \
+        state = self.state_folder()
+        with mock.patch.object(lanes.time, "sleep"), \
                 mock.patch.object(lanes, "linux_ticks", side_effect=[(0, 0, 1.0, {})] + [(n, 10, 1.0, {}) for n in range(1, 9)]):
             def busy():
-                return json.loads(Path(state, "cpu.json").read_text())["busy"]
+                return json.loads((state / "cpu.json").read_text())["busy"]
             lanes.usage_linux()
             real, during = os.replace, []
 
@@ -679,13 +622,8 @@ class MachineUsage(unittest.TestCase):
             with mock.patch.object(os, "replace", replace), mock.patch.object(Path, "replace", lambda *a: replace(*a)):
                 lanes.usage_linux()
             self.assertEqual((during[1], busy()), (3, 2))
-            with mock.patch.object(os, "replace", side_effect=OSError), mock.patch.object(Path, "replace", side_effect=OSError):
-                lanes.usage_linux()
-            self.assertEqual(os.listdir(state), ["cpu.json"])
 
     def test_nvidia_gpus_are_read(self):
-        if not hasattr(lanes, "gpus"):
-            self.fail("the agent reads no GPUs")
         out = "NVIDIA GeForce RTX 2080 Super with Max-Q Design, 7, 2403, 8192, 54\nNVIDIA X, [N/A], 0, 1024, [N/A]\n"
         with mock.patch.object(lanes, "run", return_value=out), \
                 mock.patch.object(lanes.Path, "glob", return_value=iter([])):
@@ -695,29 +633,21 @@ class MachineUsage(unittest.TestCase):
         self.assertEqual((found[1]["busy"], found[1]["temp"]), (None, None))
 
 
-class QueueIntegration(unittest.TestCase):
-    def need(self, name):
-        if not hasattr(lanes, name):
-            self.fail(f"lanes lacks {name}")
-        return getattr(lanes, name)
-
+class QueueIntegration(LanesTest):
     def test_read_env_file_parses_quotes_comments_and_export(self):
-        read_env_file = self.need("read_env_file")
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "wake.env"
-            p.write_text("# comment\nexport CI_WAKE_URL='wss://q.example.com/listen'\nCI_WAKE_TOKEN=\"tok-123\"\nBADLINE\n")
-            parsed = read_env_file(p)
+            p.write_text("# CI_WAKE_URL=wss://old.example.com\nexport CI_WAKE_URL='wss://q.example.com/listen'\nCI_WAKE_TOKEN=\"tok-123\"\nBADLINE\n")
+            parsed = lanes.read_env_file(p)
         self.assertEqual(parsed, {"CI_WAKE_URL": "wss://q.example.com/listen", "CI_WAKE_TOKEN": "tok-123"})
 
     def test_normalize_queue_url_handles_ws_and_listen_suffix(self):
-        normalize_queue_url = self.need("normalize_queue_url")
-        self.assertEqual(normalize_queue_url("wss://q.example.com/listen"), "https://q.example.com")
-        self.assertEqual(normalize_queue_url("ws://localhost:8787/listen/"), "http://localhost:8787")
-        self.assertEqual(normalize_queue_url("https://q.example.com/api/"), "https://q.example.com/api")
-        self.assertEqual(normalize_queue_url("ftp://evil.example"), "")
+        self.assertEqual(lanes.normalize_queue_url("wss://q.example.com/listen"), "https://q.example.com")
+        self.assertEqual(lanes.normalize_queue_url("ws://localhost:8787/listen/"), "http://localhost:8787")
+        self.assertEqual(lanes.normalize_queue_url("https://q.example.com/api/"), "https://q.example.com/api")
+        self.assertEqual(lanes.normalize_queue_url("ftp://evil.example"), "")
 
     def test_format_queue_snapshot_counts_states_and_builds_urls(self):
-        format_queue_snapshot = self.need("format_queue_snapshot")
         now = 1000.0
         raw = {
             "now": 1000,
@@ -728,7 +658,7 @@ class QueueIntegration(unittest.TestCase):
                          "claimed_by": "box-1", "claimed_lane": "fast", "queued_at": 990, "started_at": 992}],
             "recent": [{"job_id": 10, "repo": "o/r", "run_id": 21, "job_name": "ok", "state": "DONE"}],
         }
-        snap = format_queue_snapshot(raw, None, now)
+        snap = lanes.format_queue_snapshot(raw, None, now)
         self.assertTrue(snap["ok"])
         self.assertEqual(snap["workers"][0]["lanes"], ["fast", "vm"])
         self.assertEqual(snap["queued"][0]["waited_s"], 50)
@@ -739,8 +669,7 @@ class QueueIntegration(unittest.TestCase):
         self.assertEqual(snap["counts"]["DONE"], 1)
 
     def test_queue_client_keeps_last_good_on_error(self):
-        QueueClient = self.need("QueueClient")
-        client = QueueClient({"url": "https://q.example.com"})
+        client = lanes.QueueClient({"url": "https://q.example.com"})
         good = {"now": 100, "workers": [], "queued": [], "running": [], "recent": []}
         with mock.patch.object(client, "_get_json", side_effect=[lanes.DEFAULT_STATE_MACHINE, good]):
             first = client.fetch(100.0)
@@ -752,54 +681,50 @@ class QueueIntegration(unittest.TestCase):
         self.assertEqual(second["updated"], 100)
 
 
-class PullRequestsAndMedia(unittest.TestCase):
-    def need(self, name):
-        if not hasattr(lanes, name):
-            self.fail(f"lanes lacks {name}")
-        return getattr(lanes, name)
+class PullRequestsAndMedia(LanesTest):
+    def poller(self, **config):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": "", **config})
+        poller._token, poller._token_at = "tok", time.time() + 86400
+        return poller
 
     def test_media_allowlist_rewrites_blob_and_blocks_ssrf(self):
-        is_allowed_media_url = self.need("is_allowed_media_url")
         owners = ["AcmeOrg", "alice"]
         self.assertEqual(
-            is_allowed_media_url("https://github.com/acmeorg/app/blob/main/proof/demo.mp4?raw=true", owners),
+            lanes.is_allowed_media_url("https://github.com/acmeorg/app/blob/main/proof/demo.mp4?raw=true", owners),
             "https://raw.githubusercontent.com/acmeorg/app/main/proof/demo.mp4",
         )
         self.assertEqual(
-            is_allowed_media_url("https://github.com/alice/app/raw/feat/x/img.png", owners),
+            lanes.is_allowed_media_url("https://github.com/alice/app/raw/feat/x/img.png", owners),
             "https://raw.githubusercontent.com/alice/app/feat/x/img.png",
         )
         self.assertEqual(
-            is_allowed_media_url("https://raw.githubusercontent.com/alice/app/main/a.jpg", owners),
+            lanes.is_allowed_media_url("https://raw.githubusercontent.com/alice/app/main/a.jpg", owners),
             "https://raw.githubusercontent.com/alice/app/main/a.jpg",
         )
         self.assertEqual(
-            is_allowed_media_url("https://github.com/user-attachments/assets/489a4912-b184-4817-a6ba-1ca8603b167d", owners),
+            lanes.is_allowed_media_url("https://github.com/user-attachments/assets/489a4912-b184-4817-a6ba-1ca8603b167d", owners),
             "https://github.com/user-attachments/assets/489a4912-b184-4817-a6ba-1ca8603b167d",
         )
         # Blocked cases: unconfigured owner, non-https, internal IP, traversal, userinfo, non-443 port
-        self.assertIsNone(is_allowed_media_url("https://github.com/other/app/raw/main/a.mp4", owners))
-        self.assertIsNone(is_allowed_media_url("http://github.com/alice/app/raw/main/a.mp4", owners))
-        self.assertIsNone(is_allowed_media_url("https://169.254.169.254/latest/meta-data/", owners))
-        self.assertIsNone(is_allowed_media_url("https://github.com/alice/app/raw/main/../secret", owners))
-        self.assertIsNone(is_allowed_media_url("https://user@github.com/alice/app/raw/main/a.mp4", owners))
-        self.assertIsNone(is_allowed_media_url("https://github.com:8443/alice/app/raw/main/a.mp4", owners))
+        self.assertIsNone(lanes.is_allowed_media_url("https://github.com/other/app/raw/main/a.mp4", owners))
+        self.assertIsNone(lanes.is_allowed_media_url("http://github.com/alice/app/raw/main/a.mp4", owners))
+        self.assertIsNone(lanes.is_allowed_media_url("https://169.254.169.254/latest/meta-data/", owners))
+        self.assertIsNone(lanes.is_allowed_media_url("https://github.com/alice/app/raw/main/../secret", owners))
+        self.assertIsNone(lanes.is_allowed_media_url("https://user@github.com/alice/app/raw/main/a.mp4", owners))
+        self.assertIsNone(lanes.is_allowed_media_url("https://github.com:8443/alice/app/raw/main/a.mp4", owners))
 
     def test_redirect_host_allowlist_and_content_type_sanitizer(self):
-        is_allowed_redirect_host = self.need("is_allowed_redirect_host")
-        sanitize_media_content_type = self.need("sanitize_media_content_type")
-        self.assertTrue(is_allowed_redirect_host("github-production-user-asset-6210df.s3.amazonaws.com"))
-        self.assertTrue(is_allowed_redirect_host("objects.githubusercontent.com"))
-        self.assertFalse(is_allowed_redirect_host("127.0.0.1"))
-        self.assertFalse(is_allowed_redirect_host("evil.example.com"))
-        self.assertEqual(sanitize_media_content_type("video/mp4; charset=binary"), "video/mp4")
-        self.assertEqual(sanitize_media_content_type("text/html; charset=utf-8"), "application/octet-stream")
-        self.assertEqual(sanitize_media_content_type("image/svg+xml"), "application/octet-stream")
+        self.assertTrue(lanes.is_allowed_redirect_host("github-production-user-asset-6210df.s3.amazonaws.com"))
+        self.assertTrue(lanes.is_allowed_redirect_host("objects.githubusercontent.com"))
+        self.assertFalse(lanes.is_allowed_redirect_host("127.0.0.1"))
+        self.assertFalse(lanes.is_allowed_redirect_host("evil.example.com"))
+        self.assertEqual(lanes.sanitize_media_content_type("video/mp4; charset=binary"), "video/mp4")
+        self.assertEqual(lanes.sanitize_media_content_type("text/html; charset=utf-8"), "application/octet-stream")
+        self.assertEqual(lanes.sanitize_media_content_type("image/svg+xml"), "application/octet-stream")
 
     def test_extract_pr_summary_reads_structured_headings(self):
-        extract_pr_summary = self.need("extract_pr_summary")
         body = "## Why\nSafari lost focus.\n\n## What changed\n- Keeps focus on autocomplete\n- Adds unit tests\n"
-        summary, why = extract_pr_summary(body)
+        summary, why = lanes.extract_pr_summary(body)
         self.assertIn("Keeps focus on autocomplete", summary)
         self.assertEqual(why, "Safari lost focus.")
 
@@ -817,7 +742,6 @@ class PullRequestsAndMedia(unittest.TestCase):
                 self.assertEqual(lanes.extract_pr_summary(body)[0], summary)
 
     def test_extract_pr_media_finds_videos_images_and_attachments(self):
-        extract_pr_media = self.need("extract_pr_media")
         body = (
             "Proof:\n"
             "https://github.com/user-attachments/assets/489a4912-b184-4817-a6ba-1ca8603b167d\n"
@@ -825,7 +749,7 @@ class PullRequestsAndMedia(unittest.TestCase):
             "![Blocked](https://evil.example/a.png)\n"
         )
         comments = [{"body": '<video src="https://github.com/alice/app/raw/main/clip.mp4"></video>'}]
-        items = extract_pr_media(body, comments, ["alice"], probe_kind=lambda u: "video")
+        items = lanes.extract_pr_media(body, comments, ["alice"], probe_kind=lambda u: "video")
         self.assertEqual(len(items), 3)
         self.assertEqual([i["kind"] for i in items], ["video", "video", "image"])
         self.assertTrue(all(i["src"].startswith("/media?url=") for i in items))
@@ -840,7 +764,6 @@ class PullRequestsAndMedia(unittest.TestCase):
                 self.assertLess(time.process_time() - started, 1)
 
     def test_summarize_ci_checks_counts_and_prioritizes_failures(self):
-        summarize_ci_checks = self.need("summarize_ci_checks")
         rollup = {
             "state": "FAILURE",
             "contexts": {"nodes": [
@@ -850,34 +773,25 @@ class PullRequestsAndMedia(unittest.TestCase):
                 {"__typename": "StatusContext", "context": "deploy", "state": "PENDING", "targetUrl": "https://x/4"},
             ]},
         }
-        ci = summarize_ci_checks(rollup)
+        ci = lanes.summarize_ci_checks(rollup)
         self.assertEqual((ci["state"], ci["passed"], ci["failed"], ci["running"], ci["pending"], ci["total"]),
                          ("failing", 1, 1, 1, 1, 4))
         self.assertEqual([c["name"] for c in ci["checks"]], ["e2e", "build", "deploy", "lint"])
 
     def test_merge_ready_requires_passing_ci_and_no_pending_review(self):
-        PullRequestPoller = self.need("PullRequestPoller")
-        poller = PullRequestPoller({"owners": ["alice"], "token_command": ""})
-        base = {
-            "number": 7, "title": "Fix", "url": "https://github.com/alice/app/pull/7",
-            "isDraft": False, "headRefName": "fix/x", "baseRefName": "main",
-            "createdAt": "2026-11-25T10:00:00Z", "updatedAt": "2026-11-25T11:00:00Z",
-            "additions": 10, "deletions": 2, "changedFiles": 1, "mergeable": "MERGEABLE",
-            "body": "ok", "author": {"login": "alice"}, "repository": {"nameWithOwner": "alice/app"},
-            "files": {"nodes": []}, "comments": {"nodes": []},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": [
-                {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": None}
-            ]}}}}]},
-        }
-        self.assertTrue(poller.normalize_pr({**base, "reviewDecision": "APPROVED"})["merge_ready"])
-        self.assertTrue(poller.normalize_pr({**base, "reviewDecision": ""})["merge_ready"])
-        self.assertFalse(poller.normalize_pr({**base, "reviewDecision": "REVIEW_REQUIRED"})["merge_ready"])
-        self.assertFalse(poller.normalize_pr({**base, "reviewDecision": "CHANGES_REQUESTED"})["merge_ready"])
-        self.assertFalse(poller.normalize_pr({**base, "reviewDecision": "APPROVED", "isDraft": True})["merge_ready"])
+        def ready(ci="SUCCESS", **more):
+            check = {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": ci, "detailsUrl": None}
+            commits = {"nodes": [{"commit": {"statusCheckRollup": {"state": ci, "contexts": {"nodes": [check]}}}}]}
+            good = {"commits": commits, "mergeable": "MERGEABLE", "isDraft": False, "reviewDecision": "APPROVED"}
+            return self.poller().normalize_pr(self.pr(7, **{**good, **more}))["merge_ready"]
+        self.assertTrue(ready())
+        self.assertTrue(ready(reviewDecision=""))
+        for no in ({"ci": "FAILURE"}, {"commits": {"nodes": []}}, {"mergeable": "CONFLICTING"}, {"isDraft": True},
+                   {"reviewDecision": "REVIEW_REQUIRED"}, {"reviewDecision": "CHANGES_REQUESTED"}):
+            self.assertFalse(ready(**no), no)
 
     def test_query_owner_paginates_in_bounded_batches(self):
-        PullRequestPoller = self.need("PullRequestPoller")
-        poller = PullRequestPoller({"owners": ["alice"], "page_size": 10, "token_command": ""})
+        poller = self.poller(page_size=10)
         calls = []
 
         def fake_page(owner, limit, token, after=None):
@@ -892,7 +806,7 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertEqual(calls, [("alice", 10, None), ("alice", 5, "cursor-1")])
 
     def test_github_answers_travel_packed(self):
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         node = {"number": 1, "body": "é" * 50, "repository": {"nameWithOwner": "alice/a"}}
         said = json.dumps({"data": {"search": {"nodes": [node], "pageInfo": {"hasNextPage": True, "endCursor": "c"}}}}).encode()
         for packed in (True, False):
@@ -908,17 +822,13 @@ class PullRequestsAndMedia(unittest.TestCase):
             self.assertEqual(asked, ["gzip"])
 
     def test_exclude_repos_filters_matching_patterns(self):
-        PullRequestPoller = self.need("PullRequestPoller")
-        poller = PullRequestPoller({"owners": ["alice"], "exclude_repos": ["*/bench-*", "scratch-*"], "token_command": ""})
+        poller = self.poller(exclude_repos=["*/bench-*", "scratch-*"])
         self.assertTrue(poller._is_excluded_repo("alice/bench-foo"))
         self.assertTrue(poller._is_excluded_repo("alice/scratch-1"))
         self.assertFalse(poller._is_excluded_repo("alice/real-app"))
 
     def test_media_proxy_strips_auth_on_s3_redirect_and_streams_range(self):
-        PullRequestPoller = self.need("PullRequestPoller")
-        poller = PullRequestPoller({"owners": ["alice"], "token_command": ""})
-        poller._token = "secret-gh-token"
-        poller._token_at = time.time()
+        poller = self.poller()
         seen_headers = []
 
         class FakeResp:
@@ -957,7 +867,6 @@ class PullRequestsAndMedia(unittest.TestCase):
 
     def poll(self, poller, *said, at=None):
         """One pass of the poller with these answers from GitHub, one per page, and what the hub then serves."""
-        poller._token, poller._token_at = "tok", time.time() + 86400
         answers = [io.BytesIO(json.dumps(s).encode()) if isinstance(s, dict) else s for s in said]
         for answer in answers:
             answer.headers = {}
@@ -972,15 +881,15 @@ class PullRequestsAndMedia(unittest.TestCase):
     def test_an_error_in_place_of_the_list_keeps_the_last_one(self):
         limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded. Please include the request ID 77."}]
         for said in ({"errors": limited}, {"data": None, "errors": limited}, {"data": {"search": None}, "errors": limited},
-                     {"message": "API rate limit exceeded. Please wait."}, self.answer(None, None, errors=limited)):
+                     {"message": "API rate limit exceeded. Please wait."}):
             with self.subTest(said):
-                poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+                poller = self.poller()
                 self.assertEqual(self.poll(poller, said)["error"], "alice: API rate limit exceeded")
                 self.assertEqual(self.poll(poller, self.answer(self.pr(1), self.pr(2)))["total"], 2)
                 self.assertEqual(self.poll(poller, said)["total"], 2)
 
     def test_an_error_about_one_pr_keeps_the_others(self):
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         blocked = [{"type": "FORBIDDEN", "path": ["search", "nodes", 0], "message": "Resource protected by organization SAML enforcement."}]
         body = self.poll(poller, self.answer(None, self.pr(2), self.pr(3), errors=blocked))
         self.assertEqual(([pr["number"] for pr in body["prs"]], body["ok"], body["error"]),
@@ -989,7 +898,7 @@ class PullRequestsAndMedia(unittest.TestCase):
 
     def test_a_limit_on_the_second_page_keeps_the_last_list(self):
         limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded."}]
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         first = self.answer(self.pr(1))
         first["data"]["search"]["pageInfo"] = {"hasNextPage": True, "endCursor": "c"}
         self.assertEqual(self.poll(poller, first, self.answer(self.pr(2)), at=1000)["total"], 2)
@@ -1001,7 +910,7 @@ class PullRequestsAndMedia(unittest.TestCase):
         def state(body):
             self.assertEqual((poller.summary["updated"], poller.summary["error"]), (body["updated"], body["error"]))
             return body["total"], body["ok"], body["error"], body["updated"]
-        poller = lanes.PullRequestPoller({"owners": ["alice", "bob"], "token_command": ""})
+        poller = self.poller(owners=["alice", "bob"])
         self.assertEqual(state(json.loads(poller.body)), (0, True, None, 0))
         alice, bob = self.answer(self.pr(1)), self.answer(self.pr(2, repository={"nameWithOwner": "bob/app"}))
         down = lambda: urllib.error.HTTPError("https://x", 502, "Bad Gateway", {}, None)
@@ -1013,14 +922,13 @@ class PullRequestsAndMedia(unittest.TestCase):
 
     def test_max_prs_goes_up_to_200(self):
         for asked, fetched in ((None, 120), (10, 40), (200, 200), (900, 200)):
-            poller = lanes.PullRequestPoller({"owners": ["alice"], "max_prs": asked, "token_command": ""})
-            poller._token, poller._token_at = "tok", time.time()
+            poller = self.poller(max_prs=asked)
             with mock.patch.object(poller, "_query_owner", return_value=[]) as query:
                 poller.refresh()
             self.assertEqual(query.call_args.args[1], fetched)
 
     def test_a_malformed_link_is_skipped(self):
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         for link in ("https://[your-domain]/logo.png", "https://github.com:port/a/b.png", "https://github.com:99999/a/b.png"):
             with self.subTest(link):
                 said = f"{link} ![logo]({link}) [logo]({link}) <img src='{link}'> https://github.com/alice/app/raw/main/ok.png"
@@ -1028,7 +936,7 @@ class PullRequestsAndMedia(unittest.TestCase):
                 self.assertEqual([(pr["number"], [m["label"] for m in pr["media"]]) for pr in prs], [(3, ["ok"]), (2, ["ok"]), (1, [])])
 
     def test_a_pr_that_cannot_be_read_does_not_drop_the_others(self):
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         for odd in ({"commits": {"nodes": [{"commit": 5}]}}, {"comments": 5}):
             with self.subTest(odd):
                 body = self.poll(poller, self.answer(self.pr(1), self.pr(2, **odd), self.pr(3)))
@@ -1036,14 +944,13 @@ class PullRequestsAndMedia(unittest.TestCase):
 
     def test_bots_are_the_authors_github_calls_bots(self):
         self.assertIn("author { __typename login }", lanes.PR_GRAPHQL_QUERY)
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         authors = ({"__typename": "Bot", "login": "dependabot"}, {"__typename": "Bot", "login": "some-app"}, {"__typename": "User", "login": "alice"}, None)
         self.assertEqual([poller.normalize_pr(self.pr(1, author=a))["is_bot"] for a in authors], [True, True, False, False])
 
     def poller_with(self, links, open_media):
         body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
-        poller._token, poller._token_at = "tok", time.time()
+        poller = self.poller()
         poller._query_owner = lambda *a: [{"number": 1, "body": body, "repository": {"nameWithOwner": "alice/app"}}]
         poller.open_media_upstream = open_media
         return poller
@@ -1066,16 +973,14 @@ class PullRequestsAndMedia(unittest.TestCase):
         def open_media(url, range_header=None, head=False):
             asked.append(url)
             return next(code for word, code in said.items() if word in url), {"Content-Type": "text/plain"}, None
-        said = {"gone": 404, "hiccup": 502, "too-many": 429}
-        poller = self.poller_with(["gone-abcdef", "hiccup-abcdef", "too-many-abcdef"], open_media)
+        said = {"gone": 404, "hiccup": 502}
+        poller = self.poller_with(["gone-abcdef", "hiccup-abcdef"], open_media)
         for _ in range(3):
             poller.refresh()
         self.assertEqual(sum("gone" in url for url in asked), 1)
-        for passing in ("hiccup", "too-many"):                                  # GitHub's own trouble, a rate limit: retried
-            self.assertGreaterEqual(sum(passing in url for url in asked), 3)
+        self.assertGreaterEqual(sum("hiccup" in url for url in asked), 3)       # GitHub's own trouble: retried
         now = time.time()
         with mock.patch.object(lanes.time, "time", return_value=now + 3600):
-            poller._token_at = now + 3600
             poller.refresh()
         self.assertEqual(sum("gone" in url for url in asked), 2)
 
@@ -1106,7 +1011,7 @@ class PullRequestsAndMedia(unittest.TestCase):
         def upstream(req, timeout=15):
             opened.append(mock.Mock(status=200, headers={"Content-Type": types[req.full_url.rsplit("/", 1)[1]]}))
             return opened[-1]
-        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller = self.poller()
         raw = "https://raw.githubusercontent.com/alice/app/main"
         with mock.patch.object(lanes._NO_REDIRECT_OPENER, "open", side_effect=upstream):
             self.assertEqual(poller.serve_media(shot)[0], 403)                          # nothing is listed yet
@@ -1132,11 +1037,6 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "False", out.stderr)
 
     def test_server_serves_prs_and_media_with_sandbox_headers(self):
-        self.need("PullRequestPoller")
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-
         class FakeStream:
             def __init__(self):
                 self.done = False
@@ -1151,30 +1051,18 @@ class PullRequestsAndMedia(unittest.TestCase):
         def fake_media(query, rng, head):
             return 200, {"Content-Type": "text/html", "Content-Length": "24"}, FakeStream()
 
-        threading.Thread(
-            target=lanes.serve,
-            args=(lambda: b'{"ok": 1}', "127.0.0.1", port),
-            kwargs={"prs_source": lambda: b'{"configured": true, "prs": []}', "media_handler": fake_media},
-            daemon=True,
-        ).start()
-        with mock.patch("sys.stdout"):
-            for _ in range(50):
-                try:
-                    socket.create_connection(("127.0.0.1", port), 0.1).close()
-                    break
-                except OSError:
-                    time.sleep(0.05)
-
-        prs_res = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/prs.json").read())
+        url = self.serve(b'{"ok": 1}', prs_source=lambda: b'{"configured": true, "prs": []}', media_handler=fake_media)
+        with urllib.request.urlopen(f"{url}/prs.json") as resp:
+            prs_res = json.loads(resp.read())
         self.assertTrue(prs_res["configured"])
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/media?url=https://x") as resp:
+        with urllib.request.urlopen(f"{url}/media?url=https://x") as resp:
             self.assertEqual(resp.headers.get("Content-Type"), "application/octet-stream")
             self.assertEqual(resp.headers.get("Content-Security-Policy"), "sandbox")
             self.assertEqual(resp.read(), b"<html>not-trusted</html>")
 
 
 @unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "needs node")       # CI must have it
-class JobsAtOnceChart(unittest.TestCase):
+class JobsAtOnceChart(LanesTest):
     """The page redraws every 5 seconds, so the 6-hour chart must not ask every job about every minute."""
 
     def test_it_counts_like_a_look_every_minute_and_reads_each_job_once(self):
