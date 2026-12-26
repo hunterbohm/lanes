@@ -142,13 +142,28 @@ def run(args: list, timeout: float = 20, failed: str | None = "") -> str:
         return failed
 
 
+def save_state(name: str, state: dict) -> None:
+    """Keep something for the next pass. Two agents can run at once, so each writes a file of its own first."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        handle, temp = tempfile.mkstemp(prefix=f"{name}.", dir=STATE_DIR)
+        try:
+            with open(handle, "w") as out:
+                out.write(json.dumps(state))
+            os.replace(temp, STATE_DIR / name)
+        except OSError:
+            os.unlink(temp)
+    except OSError:
+        pass
+
+
 def journal_lines(units: list, now: float) -> dict:
     """{unit: the job lines its runner printed in the last 7 hours}. Reading 7 hours of journal for every runner is the
     dearest thing the agent does, so it keeps what it read: a pass asks only for what came after the last line it saw,
     for all runners at once. Every hour, and when the runners change, it reads the 7 hours again."""
-    state, hours = STATE_DIR / "journal.json", RECENT_S // 3600 + 1
+    hours, changed = RECENT_S // 3600 + 1, True
     try:
-        kept = json.loads(state.read_text())
+        kept = json.loads((STATE_DIR / "journal.json").read_text())
         known = (list(kept["lines"].keys()) == units and 0 <= now - kept["since"] < 3600 and bool(kept["cursor"])
                  and all(LOG_LINE.search(line.rstrip()) for said in kept["lines"].values() for line in said))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -169,8 +184,7 @@ def journal_lines(units: list, now: float) -> dict:
             # The line at the cursor, or one printed while the 7 hours were being read, is there already.
             if LOG_LINE.search(line.rstrip()) and line not in lines[unit]:
                 lines[unit].append(line)
-        if cursor == kept["cursor"]:
-            state = None                        # nothing new to save
+        changed = cursor != kept["cursor"]
     else:
         kept, lines = {"since": now}, {}
         cursor = run(["journalctl", "--no-pager", "-q", "-n", "1", "-o", "cat", "--show-cursor"]).rpartition("-- cursor: ")[2].strip()
@@ -178,16 +192,11 @@ def journal_lines(units: list, now: float) -> dict:
             printed = run(["journalctl", "--no-pager", "-o", "cat", "-u", unit, "--since", f"-{hours}h"], failed=None)
             lines[unit] = [line for line in (printed or "").splitlines() if LOG_LINE.search(line.rstrip())]
             if printed is None:                 # it took too long: keep nothing, and read it all again on the next pass
-                state = None
+                changed = False
     oldest = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(now - hours * 3600))
     lines = {unit: [line for line in said if LOG_LINE.search(line.rstrip())[1] >= oldest] for unit, said in lines.items()}
-    if state:
-        try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            (STATE_DIR / "journal.json.new").write_text(json.dumps({**kept, "cursor": cursor, "lines": lines}))
-            (STATE_DIR / "journal.json.new").replace(state)
-        except OSError:
-            pass
+    if changed:
+        save_state("journal.json", {**kept, "cursor": cursor, "lines": lines})
     return lines
 
 
@@ -372,17 +381,7 @@ def usage_linux() -> tuple:
         time.sleep(0.5)
         now = time.time()
     busy, total, uptime, procs = linux_ticks()
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        handle, temp = tempfile.mkstemp(prefix="cpu.json.", dir=STATE_DIR)      # its own: two agents can run at once
-        try:
-            with open(handle, "w") as out:
-                out.write(json.dumps({"t": now, "busy": busy, "total": total, "uptime": uptime, "procs": procs}))
-            os.replace(temp, state)
-        except OSError:
-            os.unlink(temp)
-    except OSError:
-        pass
+    save_state("cpu.json", {"t": now, "busy": busy, "total": total, "uptime": uptime, "procs": procs})
     cpu = round(100 * (busy - last["busy"]) / max(1, total - last["total"]), 1)
     hz, seconds = os.sysconf("SC_CLK_TCK"), max(0.1, now - last["t"])
     since = last.get("uptime", uptime) * hz
