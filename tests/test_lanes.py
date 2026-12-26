@@ -333,6 +333,87 @@ class AgentOverSsh(unittest.TestCase):
                                             env=env, timeout=30).stdout for more in ([], ["--gzip"]))
         self.assertEqual(json.loads(plain)["version"], lanes.VERSION)
         self.assertEqual(json.loads(gzip.decompress(packed)).keys(), json.loads(plain).keys())
+class SlowMachine(unittest.TestCase):
+    """A machine that is off or asleep takes up to 25 seconds to fail. The others must not wait for it."""
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        for name, value in (("STATE_DIR", Path(state.name)), ("SLOW_S", 0.1)):
+            patcher = mock.patch.object(lanes, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.wake = threading.Event()
+        self.addCleanup(self.wake.set)
+        self.asked = []
+        self.hub = lanes.Hub({"machines": [{"name": "ok"}, {"name": "asleep"}]})
+        self.hub.read = self.read
+
+    def read(self, m):
+        self.asked.append(m["name"])
+        if m["name"] == "asleep":
+            self.wake.wait(10)
+        return {"load": float(self.asked.count(m["name"])), "jobs": []}
+
+    def pass_once(self):
+        thread = threading.Thread(target=self.hub.refresh, daemon=True)
+        thread.start()
+        thread.join(2)
+        self.assertFalse(thread.is_alive(), "the pass waited for the machine that does not answer")
+        return {m["name"]: m for m in json.loads(self.hub.body)["machines"]}
+
+    def test_the_others_are_shown_and_it_is_asked_only_once(self):
+        self.assertEqual(self.pass_once()["ok"]["load"], 1.0)
+        seen = self.pass_once()
+        self.assertEqual(seen["ok"]["load"], 2.0)
+        self.assertEqual((seen["asleep"]["ok"], seen["asleep"]["error"]), (False, "not checked yet"))
+        self.assertEqual(self.asked.count("asleep"), 1)
+
+    def test_its_answer_shows_before_the_next_pass(self):
+        self.pass_once()
+        threading.Timer(0.1, self.wake.set).start()
+        self.hub.pause(0.5)
+        seen = {m["name"]: m for m in json.loads(self.hub.body)["machines"]}
+        self.assertTrue(seen["asleep"]["ok"])
+        self.assertEqual(self.asked.count("ok"), 1)
+
+    def test_a_read_that_never_ends_stops_showing_the_last_reading(self):
+        self.wake.set()
+        self.assertTrue(self.pass_once()["asleep"]["ok"])
+        self.wake.clear()
+        self.assertTrue(self.pass_once()["asleep"]["ok"])
+        later = time.monotonic() + 61
+        with mock.patch.object(lanes.time, "monotonic", return_value=later):
+            seen = self.pass_once()
+        self.assertEqual((seen["asleep"]["ok"], seen["ok"]["ok"]), (False, True))
+        self.wake.set()
+        self.hub.pause(0.2)
+        self.assertTrue(self.pass_once()["asleep"]["ok"])
+
+    def test_a_machine_added_back_does_not_show_its_old_reading(self):
+        self.wake.set()
+        both = self.hub.machines
+        self.pass_once()
+        self.hub.machines = both[:1]
+        self.pass_once()
+        self.wake.clear()
+        self.hub.machines = both
+        self.assertEqual(self.pass_once()["asleep"]["error"], "not checked yet")
+class OverSSH(unittest.TestCase):
+    def read(self, **run):
+        """What the hub makes of a remote machine when ssh does this, and how ssh was run."""
+        with mock.patch.object(lanes.subprocess, "run", **run) as ssh:
+            return lanes.Hub({"machines": []}).read({"name": "a", "ssh": "a-host"}), ssh.call_args
+
+    def test_a_slow_source_has_its_30_seconds(self):
+        with mock.patch.object(lanes.subprocess, "Popen") as popen:
+            popen.return_value.communicate.return_value = ("{}", None)
+            lanes.run_source("x")
+        source_s = popen.return_value.communicate.call_args.kwargs["timeout"]
+        said, ssh = self.read(side_effect=lanes.subprocess.TimeoutExpired("ssh", 1))
+        self.assertEqual(source_s, 30)
+        self.assertGreaterEqual(ssh.kwargs["timeout"], source_s + 5)
+        self.assertEqual(said, {"error": f"no answer in {ssh.kwargs['timeout']} seconds"})
 
 
 class Server(unittest.TestCase):

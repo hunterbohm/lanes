@@ -49,6 +49,10 @@ STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
 PAGE_PLACES = (Path(__file__).resolve().parent / "lanes.html", Path.home() / ".local/share/lanes/lanes.html")
 RECENT_S = 6 * 3600              # finished jobs are kept this long
 REFRESH_S = 5
+SLOW_S = 2                       # a pass waits this long for every machine; one that takes longer joins when it answers
+STUCK_S = 60                     # a read still going after this shows as an error, not as the machine's last good reading
+SOURCE_S = 30                    # a source gets this long
+ANSWER_S = SOURCE_S + 10         # and a machine this long to answer over SSH: a slow source, then the rest of the agent
 LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
@@ -277,7 +281,7 @@ def run_source(command: str) -> dict:
     proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        out, _ = proc.communicate(timeout=30)
+        out, _ = proc.communicate(timeout=SOURCE_S)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, 9)
         proc.communicate()
@@ -1323,6 +1327,9 @@ class Hub:
         self.queue_client = QueueClient(config["queue"]) if isinstance(config.get("queue"), dict) else None
         self.prs = prs
         self.listed_at = 0.0
+        self.asked_at = 0.0
+        self.readers: dict = {}             # name -> the thread reading it (None: the queue), and when it started
+        self.answered = threading.Event()   # one of them just finished
         self.snaps: dict = {}
         self.plain: set = set()             # machines whose packed answer didn't arrive whole
         self.queue_snap: dict | None = None
@@ -1344,9 +1351,9 @@ class Hub:
                "-o", "ControlPath=~/.ssh/lanes-%C", "-o", "ControlPersist=300", *shlex.split(machine.get("ssh_options", "")),
                "--", machine["ssh"], command]
         try:
-            out = subprocess.run(ssh, capture_output=True, timeout=25)
+            out = subprocess.run(ssh, capture_output=True, timeout=ANSWER_S)
         except subprocess.TimeoutExpired:
-            return {"error": "no answer in 25 seconds"}
+            return {"error": f"no answer in {ANSWER_S} seconds"}
         except OSError as error:
             return {"error": f"can't run ssh: {error.strerror}"}
         try:
@@ -1384,17 +1391,41 @@ class Hub:
             self.machines = machines
 
     def refresh(self) -> None:
-        now = time.time()
+        """Ask every machine and publish what they say. A machine that is off or asleep takes 5 to 40 seconds to fail:
+        the others don't wait for it. Until it answers it keeps its last reading and isn't asked again."""
+        now = self.asked_at = time.time()
         self.list_machines(now)
-        configured = self.machines
-        threads = [threading.Thread(target=lambda m=m: self.snaps.__setitem__(m["name"], self.read(m)))
-                   for m in configured]
+        for name in self.snaps.keys() - {m["name"] for m in self.machines}:
+            self.snaps.pop(name, None)      # a machine taken off the list; back on it, its old reading must not show
+        for m in self.machines:
+            self.ask(m["name"], lambda m=m: self.snaps.__setitem__(m["name"], self.read(m)))
         if self.queue_client is not None:
-            threads.append(threading.Thread(target=lambda: setattr(self, "queue_snap", self.queue_client.fetch(now))))
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+            self.ask(None, lambda: setattr(self, "queue_snap", self.queue_client.fetch(now)))
+        deadline = time.monotonic() + SLOW_S
+        for thread, _ in self.readers.values():
+            thread.join(max(0, deadline - time.monotonic()))
+        self.publish()
+
+    def ask(self, name: str | None, read) -> None:
+        thread, since = self.readers.get(name, (None, 0))
+        if thread and thread.is_alive():
+            if name and time.monotonic() - since > STUCK_S:     # such as a hung GPU driver on the hub's own machine
+                self.snaps[name] = {"error": f"no answer in {STUCK_S} seconds"}
+            return
+
+        def reader() -> None:
+            try:
+                read()
+            finally:
+                self.answered.set()
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        self.readers[name] = thread, time.monotonic()
+
+    def publish(self) -> None:
+        """Merge every machine's last reading into the body the server hands out."""
+        self.answered.clear()
+        now, configured = self.asked_at, self.machines
         machines, history = [], []
         by_name: dict = {}
 
@@ -1471,7 +1502,17 @@ class Hub:
                 self.refresh()
             except Exception as error:      # keep serving the last good picture; the next pass may work
                 print(f"refresh failed: {error!r}", file=sys.stderr, flush=True)
-            time.sleep(REFRESH_S)
+            self.pause(REFRESH_S)
+
+    def pause(self, seconds: float) -> None:
+        """Sleep until the next pass, but show a slow machine's answer as soon as it comes."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if self.answered.wait(left):
+                try:
+                    self.publish()
+                except Exception as error:
+                    print(f"refresh failed: {error!r}", file=sys.stderr, flush=True)
 
 
 def heat(machine: dict) -> str | None:
