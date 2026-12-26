@@ -1036,7 +1036,7 @@ query($q: String!, $first: Int!, $after: String) {
         mergeable
         reviewDecision
         body
-        author { login }
+        author { __typename login }
         repository { nameWithOwner }
         files(first: 8) { nodes { path additions deletions } }
         comments(last: 10) { nodes { body } }
@@ -1235,8 +1235,8 @@ class PullRequestPoller:
     def normalize_pr(self, node: dict) -> dict:
         repo = node["repository"]["nameWithOwner"]
         number = int(node["number"])
-        author = ((node.get("author") or {}).get("login")) or "unknown"
-        is_bot = author.lower().endswith("[bot]") or author.lower() in ("dependabot", "renovate", "github-actions")
+        by = node.get("author") or {}
+        author = by.get("login") or "unknown"
         head_ref = str(node.get("headRefName") or "")
         is_release = head_ref.startswith(("merge-train/", "release/", "hotfix/"))
         body = str(node.get("body") or "")
@@ -1266,7 +1266,7 @@ class PullRequestPoller:
             "title": str(node.get("title") or ""),
             "url": web_url(node.get("url")),
             "author": author,
-            "is_bot": is_bot,
+            "is_bot": by.get("__typename") == "Bot",
             "is_draft": is_draft,
             "is_release": is_release,
             "head_ref": head_ref,

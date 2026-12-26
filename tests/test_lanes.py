@@ -947,6 +947,8 @@ class PullRequestsAndMedia(unittest.TestCase):
             answer.headers = {}
         for answer in answers:
             answer.headers = {}
+        for answer in answers:
+            answer.headers = {}
         with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
                 mock.patch.object(lanes.time, "time", return_value=at or time.time()):
             poller.refresh()
@@ -1007,6 +1009,12 @@ class PullRequestsAndMedia(unittest.TestCase):
             with self.subTest(odd):
                 body = self.poll(poller, self.answer(self.pr(1), self.pr(2, **odd), self.pr(3)))
                 self.assertEqual(([pr["number"] for pr in body["prs"]], body["error"]), ([3, 1], "alice/app#2: AttributeError"))
+
+    def test_bots_are_the_authors_github_calls_bots(self):
+        self.assertIn("author { __typename login }", lanes.PR_GRAPHQL_QUERY)
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        authors = ({"__typename": "Bot", "login": "dependabot"}, {"__typename": "Bot", "login": "some-app"}, {"__typename": "User", "login": "alice"}, None)
+        self.assertEqual([poller.normalize_pr(self.pr(1, author=a))["is_bot"] for a in authors], [True, True, False, False])
 
     def poller_with(self, links, open_media):
         body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)
