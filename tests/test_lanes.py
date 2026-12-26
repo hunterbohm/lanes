@@ -333,6 +333,49 @@ class AgentOverSsh(unittest.TestCase):
                                             env=env, timeout=30).stdout for more in ([], ["--gzip"]))
         self.assertEqual(json.loads(plain)["version"], lanes.VERSION)
         self.assertEqual(json.loads(gzip.decompress(packed)).keys(), json.loads(plain).keys())
+class SlowMachine(unittest.TestCase):
+    """A machine that is off or asleep takes up to 25 seconds to fail. The others must not wait for it."""
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        for name, value in (("STATE_DIR", Path(state.name)), ("SLOW_S", 0.1)):
+            patcher = mock.patch.object(lanes, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.wake = threading.Event()
+        self.addCleanup(self.wake.set)
+        self.asked = []
+        self.hub = lanes.Hub({"machines": [{"name": "ok"}, {"name": "asleep"}]})
+        self.hub.read = self.read
+
+    def read(self, m):
+        self.asked.append(m["name"])
+        if m["name"] == "asleep":
+            self.wake.wait(10)
+        return {"load": float(self.asked.count(m["name"])), "jobs": []}
+
+    def pass_once(self):
+        thread = threading.Thread(target=self.hub.refresh, daemon=True)
+        thread.start()
+        thread.join(2)
+        self.assertFalse(thread.is_alive(), "the pass waited for the machine that does not answer")
+        return {m["name"]: m for m in json.loads(self.hub.body)["machines"]}
+
+    def test_the_others_are_shown_and_it_is_asked_only_once(self):
+        self.assertEqual(self.pass_once()["ok"]["load"], 1.0)
+        seen = self.pass_once()
+        self.assertEqual(seen["ok"]["load"], 2.0)
+        self.assertEqual((seen["asleep"]["ok"], seen["asleep"]["error"]), (False, "not checked yet"))
+        self.assertEqual(self.asked.count("asleep"), 1)
+
+    def test_its_answer_shows_before_the_next_pass(self):
+        self.pass_once()
+        threading.Timer(0.1, self.wake.set).start()
+        self.hub.pause(0.5)
+        seen = {m["name"]: m for m in json.loads(self.hub.body)["machines"]}
+        self.assertTrue(seen["asleep"]["ok"])
+        self.assertEqual(self.asked.count("ok"), 1)
 
 
 class Server(unittest.TestCase):
