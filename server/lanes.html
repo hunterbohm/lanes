@@ -1106,13 +1106,14 @@
   }
 
   // What needs a look, one line per machine: a runner that is offline, paused or draining, else a machine that is
-  // silent or hot. A queue that stopped answering comes first.
+  // silent or hot. A line for each source that failed: its jobs are not on the page. A queue that stopped answering comes first.
   function alerts() {
     const by = new Map(), q = status.queue;
     for (const m of real()) {
       const top = (m.busiest || [])[0];
       if (!m.ok) by.set(m.name, `${m.name} is not answering`);
       else if (m.hot) by.set(m.name, `${m.name} is running hot: ${m.hot}${top ? ` · busiest: ${top.name} ${top.cpu}%` : ''}`);
+      for (const w of (m.ok && m.warnings) || []) by.set(`${m.name} ${w}`, `${m.name}: ${w}`);
     }
     for (const w of (q && q.workers) || []) {
       if (!w.online) by.set(w.worker_id, `${w.worker_id} is offline${typeof w.age_s === 'number' ? `, last heard from ${dur(w.age_s)} ago` : ''}`);
@@ -1127,6 +1128,7 @@
   function pulse() {
     const live = liveJobs(), queued = (status.queue && status.queue.queued) || [], done = doneJobs(), warn = alerts();
     return { live, queued, done, warn, fleet: fleet(), active: live.length + queued.length > 0, last: done[0] || null,
+      unsure: real().some((m) => m.ok && (m.warnings || []).length > 0),     // a source failed, so no jobs here may mean nothing
       tone: problem ? 'bad' : warn.length ? 'warn' : 'good' };
   }
 
@@ -1143,6 +1145,7 @@
     const title = problem ? "Can't reach the Lanes hub"
       : p.active ? countsText(p)
       : f.total && !f.online ? `No ${f.word} is online`
+      : p.unsure ? 'Some jobs may be missing'
       : `All caught up · ${f.online === f.total ? plural(f.total, f.word) : `${f.online} of ${plural(f.total, f.word)}`} online`;
     const sub = problem ? [`Showing what it last said, at ${clock.format(status.updated * 1000)}`]
       : p.active ? null
@@ -1394,7 +1397,7 @@
   function renderTop() {
     const p = status ? pulse() : null;
     ui.lamp.className = `lamp on${problem ? ' bad' : p && p.tone !== 'good' ? ` ${p.tone}` : ''}`;
-    ui.liveText.textContent = problem ? 'Hub unreachable' : !p ? 'Connecting…' : p.active ? countsText(p) : 'All caught up';
+    ui.liveText.textContent = problem ? 'Hub unreachable' : !p ? 'Connecting…' : p.active ? countsText(p) : p.unsure ? 'Jobs may be missing' : 'All caught up';
     const openPrs = prs && prs.configured ? scopeCount : status && status.pr_summary ? status.pr_summary.open : null;
     const setCount = (key, n) => { ui.tabs[key].count.hidden = n == null; ui.tabs[key].count.textContent = n == null ? '' : n; };
     setCount('prs', openPrs);
@@ -1980,7 +1983,7 @@
     const counts = [`${plural(p.live.length, 'job')} running`, status.queue ? `${p.queued.length} waiting in queue` : null].filter(Boolean);
     const title = problem ? ["Can't reach the Lanes hub"]
       : p.active ? counts.flatMap((part, i) => [i ? ' ' : null, el('span', { class: 'nb', text: i < counts.length - 1 ? `${part} ·` : part })])
-      : [f.total && !f.online ? `No ${f.word} is online` : 'All caught up — CI is online and waiting for new jobs'];
+      : [f.total && !f.online ? `No ${f.word} is online` : p.unsure ? 'Some jobs may be missing' : 'All caught up — CI is online and waiting for new jobs'];
     const sub = problem ? [`Showing what the hub last said, at ${clock.format(status.updated * 1000)}`] : [
       `${f.online} of ${plural(f.total, f.word)} online`,
       last ? el('span', {}, `Last job finished ${age(now - last.finished)} ago (`, el('b', { text: short(last.repo) }), ` · ${last.job} `,

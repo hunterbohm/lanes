@@ -292,10 +292,15 @@ def run_source(command: str) -> dict:
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, 9)
         proc.communicate()
-        raise
-    extra = read_json(out)
-    if not isinstance(extra, dict):
-        raise ValueError("not a JSON object")
+        raise ValueError(f"no answer in {SOURCE_S} seconds") from None
+    try:
+        extra = read_json(out)
+    except ValueError:
+        extra = None
+    if not isinstance(extra, dict):     # its own error text stays out of this: everyone who sees the page would read it
+        raise ValueError({0: "it printed no JSON object", 127: "command not found"}.get(proc.returncode, f"exit status {proc.returncode}"))
+    if proc.returncode:                 # it printed a list and then failed: show both
+        extra.setdefault("error", f"exit status {proc.returncode}")
     return extra
 
 
@@ -536,8 +541,8 @@ def agent() -> dict:
     for command in config.get("sources", []):
         try:
             extra = run_source(command)
-        except (subprocess.TimeoutExpired, ValueError, OSError) as error:
-            snap["errors"].append(f"source {command!r} failed: {type(error).__name__}")
+        except (ValueError, OSError) as error:
+            snap["errors"].append(f"source {command!r} failed: {error}")
             continue
         jobs, machines = entries(extra, "jobs"), entries(extra, "machines")
         recent = [r for r in entries(extra, "recent") if is_number(r.get("finished"))]
@@ -1536,8 +1541,8 @@ class Hub:
         self.listed_at = now
         try:
             listed = run_source(self.machines_command).get("machines")
-        except (subprocess.TimeoutExpired, ValueError, OSError) as error:
-            print(f"machines_command failed ({type(error).__name__}); keeping the last machine list", file=sys.stderr, flush=True)
+        except (ValueError, OSError) as error:
+            print(f"machines_command failed ({error}); keeping the last machine list", file=sys.stderr, flush=True)
             return
         machines, seen = [], set()
         for m in listed if isinstance(listed, list) else []:
@@ -1813,7 +1818,10 @@ def serve(source, host: str, port: int, names: list | None = None, prs_source=No
 
 
 def hub(path: str | None) -> None:
-    config = read_toml(Path(path) if path else CONFIG_DIR / "hub.toml")
+    file = Path(path) if path else CONFIG_DIR / "hub.toml"
+    if not file.exists() and (path or file.is_symlink()):       # without any file the hub shows its own machine
+        sys.exit(f"lanes: {file} is missing" + (f": it links to {os.readlink(file)}" if file.is_symlink() else ""))
+    config = read_toml(file)
     pr_cfg = config.get("pull_requests") if isinstance(config.get("pull_requests"), dict) else {}
     prs = PullRequestPoller(pr_cfg) if pr_cfg.get("owners") else None
     lanes = Hub(config, prs=prs)

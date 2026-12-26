@@ -245,15 +245,32 @@ class Sources(unittest.TestCase):
             hub.sample(0, [{"name": "a", "memFreeGiB": 9e14, "memGiB": 1e-300, "load": 1.0}])
         self.assertEqual(hub.samples, [{"t": 0, "a": {"load": 1.0}}])
 
-    def test_source_that_is_not_an_object_fails(self):
-        with self.assertRaises(ValueError):
-            lanes.run_source("echo '[1, 2]'")
-        with self.assertRaises(ValueError):
-            lanes.run_source("echo not json")
+    def test_a_source_that_fails_says_why(self):
+        for command, why in (("echo '[1, 2]'", "it printed no JSON object"), ("echo not json", "it printed no JSON object"), ("true", "it printed no JSON object"),
+                             ("/no/such/script 2>/dev/null", "command not found"), ("echo secret >&2; exit 3", "exit status 3"), ("sleep 5", "no answer in 0.1 seconds")):
+            with self.subTest(command=command), mock.patch.object(lanes, "SOURCE_S", 0.1 if "sleep" in command else 30):
+                self.assertEqual(self.agent(commands=[command])["errors"], [f"source {command!r} failed: {why}"])
 
-    def agent(self, *said):
-        """What the agent prints when its sources print these objects."""
-        config = {"runner_services": False, "sources": [f"echo '{json.dumps(s)}'" for s in said]}
+    def test_a_source_that_prints_its_jobs_and_then_fails_shows_both(self):
+        for said, why in (('{"jobs": [{"job": "a"}]}', "exit status 3"), ('{"jobs": [{"job": "a"}], "error": "half of it"}', "half of it")):
+            command = f"echo '{said}'; exit 3"
+            snap = self.agent(commands=[command])
+            self.assertEqual((snap["jobs"], snap["errors"]), ([{"job": "a"}], [f"source {command!r} failed: {why}"]))
+
+    def test_a_named_hub_file_that_is_missing_stops_the_hub(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "CONFIG_DIR", Path(folder)), \
+                mock.patch.object(lanes, "Hub", side_effect=RuntimeError("it started")):
+            with self.assertRaisesRegex(RuntimeError, "it started"):         # no file at all: the hub shows its own machine
+                lanes.hub(None)
+            with self.assertRaisesRegex(SystemExit, "typo.toml is missing$"):
+                lanes.hub(f"{folder}/typo.toml")
+            Path(folder, "hub.toml").symlink_to("/gone/hub.toml")
+            with self.assertRaisesRegex(SystemExit, "hub.toml is missing: it links to /gone/hub.toml$"):
+                lanes.hub(None)
+
+    def agent(self, *said, commands=()):
+        """What the agent prints when its sources print these objects, or are these commands."""
+        config = {"runner_services": False, "sources": [f"echo '{json.dumps(s)}'" for s in said] + list(commands)}
         with mock.patch.object(lanes, "read_toml", return_value=config), \
                 mock.patch.object(lanes, "usage", return_value={}):
             return lanes.agent()
