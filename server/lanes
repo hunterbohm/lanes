@@ -1391,7 +1391,7 @@ class Hub:
             self.machines = machines
 
     def refresh(self) -> None:
-        """Ask every machine and publish what they say. A machine that is off or asleep takes 5 to 25 seconds to fail:
+        """Ask every machine and publish what they say. A machine that is off or asleep takes 5 to 40 seconds to fail:
         the others don't wait for it. Until it answers it keeps its last reading and isn't asked again."""
         now = self.asked_at = time.time()
         self.list_machines(now)
