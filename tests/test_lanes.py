@@ -80,6 +80,10 @@ class RunnerLogs(LanesTest):
         events = lanes.runner_events(["2026-11-08 10:05:00Z: Job x completed with result: Skipped"])
         self.assertEqual(events[0][2], "skipped")
 
+    def test_finished_jobs_pair_with_their_start(self):
+        done = lanes.finished_jobs(lanes.runner_events(LOG))
+        self.assertEqual([(j, r, e - s) for s, e, j, r in done], [("build", "success", 150), ("test", "failure", 60)])
+
     def test_finished_job_without_start_has_none(self):
         done = lanes.finished_jobs(lanes.runner_events(["2026-11-08 10:05:00Z: Job x completed with result: Succeeded"]))
         self.assertIsNone(done[0][0])
@@ -226,6 +230,7 @@ class Links(LanesTest):
         self.assertEqual(lanes.web_url("http://x"), "http://x")
         self.assertIsNone(lanes.web_url("javascript:alert(1)"))
         self.assertIsNone(lanes.web_url("file:///etc/passwd"))
+        self.assertIsNone(lanes.web_url(None))
 
 
 class Sources(LanesTest):
@@ -369,7 +374,8 @@ class AgentOverSsh(LanesTest):
         said = json.dumps({"load": 1.5, "note": "café"}).encode()
         snap, ssh = self.read(gzip.compress(said))
         self.assertEqual((snap, ssh.args[0][-1]), ({"load": 1.5, "note": "café"}, "~/.local/bin/lanes agent --gzip"))
-        self.assertEqual(self.read(said, machine={"command": "my-agent"})[1].args[0][-1], "my-agent")
+        snap, ssh = self.read(said, machine={"command": "my-agent"})
+        self.assertEqual((snap, ssh.args[0][-1]), ({"load": 1.5, "note": "café"}, "my-agent"))
         huge = gzip.compress(b'{"note": "' + b" " * (70 << 20) + b'"}', 1)
         for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense", huge):
             self.assertEqual(self.read(broken, b"bash: lanes: not found\n", 127)[0], {"error": "agent failed: bash: lanes: not found"})
@@ -483,23 +489,24 @@ class SlowMachine(LanesTest):
 
 class Server(LanesTest):
     def test_listed_hosts_match_any_port_and_nothing_else_does(self):
-        url = self.serve(b"{}", "Hub.example", "", "192.0.2.7")
-        port = int(url.rsplit(":", 1)[1])
-
-        def answer(name):
+        def answer(name, url):
             try:
                 with urllib.request.urlopen(urllib.request.Request(f"{url}/status.json", headers={"Host": name})) as said:
                     return said.status
             except urllib.error.HTTPError as error:
                 error.close()
                 return error.code
+        plain, url = self.serve(b"{}"), self.serve(b"{}", "Hub.example", "", "192.0.2.7")
+        port = plain.rsplit(":", 1)[1]
+        self.assertEqual([answer(f"{name}:{port}", plain) for name in ("127.0.0.1", "hub.example", "evil.example")], [200, 403, 403])
+        port = int(url.rsplit(":", 1)[1])
         for name in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", f"hub.example:{port}", "hub.example", "hub.example:443",
                      "HUB.example", "192.0.2.7:9000"):
-            self.assertEqual(answer(name), 200, name)
+            self.assertEqual(answer(name, url), 200, name)
         for name in ("", f":{port}", "127.0.0.1", "localhost", f"localhost:{port + 1}", f"127.0.0.1:{port + 1}", f"evil.example:{port}", "evil.example",
                      f"hub.example.evil.example:{port}", "hub.example:443.evil.example", "xhub.example", "hub.example:443:443", "hub.example:x",
                      "192.0.2.70"):
-            self.assertEqual(answer(name), 403, name)
+            self.assertEqual(answer(name, url), 403, name)
 
     def test_a_large_reply_is_packed_for_clients_that_ask(self):
         body = json.dumps({"history": [{"repo": "acme/api", "job": "test", "finished": i} for i in range(500)]}).encode()
@@ -621,6 +628,9 @@ class MachineUsage(LanesTest):
             with mock.patch.object(os, "replace", replace), mock.patch.object(Path, "replace", lambda *a: replace(*a)):
                 lanes.usage_linux()
             self.assertEqual((during[1], busy()), (3, 2))
+            with mock.patch.object(os, "replace", side_effect=OSError), mock.patch.object(Path, "replace", side_effect=OSError):
+                lanes.usage_linux()
+            self.assertEqual(os.listdir(state), ["cpu.json"])
 
     def test_nvidia_gpus_are_read(self):
         out = "NVIDIA GeForce RTX 2080 Super with Max-Q Design, 7, 2403, 8192, 54\nNVIDIA X, [N/A], 0, 1024, [N/A]\n"
