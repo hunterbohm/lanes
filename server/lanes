@@ -269,7 +269,8 @@ def runner_services(now: float) -> tuple:
         events = runner_events(lines)
         job, since = running_job(events)
         # The log can end on 'Running job' after a crash; a job runs only while the runner has a Worker process.
-        if job and any(f"{folder.rstrip('/')}/" in worker for worker in workers()):
+        # GitHub's service starts it by the folder's real path, also when the runner was installed through a link.
+        if job and any(f"{path.rstrip('/')}/" in worker for worker in workers() for path in (folder, os.path.realpath(folder))):
             jobs.append({"repo": owner_repo, "job": job, "state": "running", "since": since, "label": name, "url": link})
         recent += [{"repo": owner_repo, "job": j, "result": r, "started": s, "finished": e, "label": name, "url": link}
                    for s, e, j, r in finished_jobs(events) if now - e < RECENT_S]
@@ -1484,6 +1485,7 @@ class Hub:
         self.readers: dict = {}             # name -> the thread reading it (None: the queue), and when it started
         self.answered = threading.Event()   # one of them just finished
         self.snaps: dict = {}
+        self.finished: dict = {}            # name -> the finished jobs it last reported: they still count while it is off
         self.plain: set = set()             # machines whose packed answer didn't arrive whole
         self.queue_snap: dict | None = None
         # Served until the first pass finishes (a second or two; SSH can take longer).
@@ -1556,6 +1558,7 @@ class Hub:
         self.list_machines(now)
         for name in self.snaps.keys() - {m["name"] for m in self.machines}:
             self.snaps.pop(name, None)      # a machine taken off the list; back on it, its old reading must not show
+            self.finished.pop(name, None)
         for m in self.machines:
             self.ask(m["name"], lambda m=m: self.snaps.__setitem__(m["name"], self.read(m)))
         if self.queue_client is not None:
@@ -1606,7 +1609,8 @@ class Hub:
             machines.append(by_name[m["name"]])
         for m, snap in snaps:
             if "error" in snap:
-                continue
+                snap = {"recent": [r for r in self.finished.get(m["name"], []) if now - r["finished"] < RECENT_S]}
+            self.finished[m["name"]] = [r for r in entries(snap, "recent") if is_number(r.get("finished"))]
             # An agent can be older or broken, and the merge below sorts: one odd value there would stop every machine.
             for job in entries(snap, "jobs"):
                 target = str(job.get("machine") or m["name"])
@@ -1615,7 +1619,7 @@ class Hub:
                                                 "since": since if is_number(since) else None})
             history += [{**r, "machine": str(r.get("machine") or m["name"]), "url": web_url(r.get("url")),
                          "started": r.get("started") if is_number(r.get("started")) else None}
-                        for r in entries(snap, "recent") if is_number(r.get("finished"))]
+                        for r in self.finished[m["name"]]]
             for extra in entries(snap, "machines"):
                 if extra.get("name"):
                     machine(str(extra["name"])).update({k: v for k, v in extra.items() if k not in ("jobs", "name", "ok")})

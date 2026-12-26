@@ -136,6 +136,17 @@ class SystemdJournal(unittest.TestCase):
         self.processes = f"bash\n/srv/{self.units[0]}/bin/Runner.Worker spawnclient\n"
         self.assertEqual(running(5), ([("o-r.a", "test")], 1))
 
+    def test_a_job_shows_for_a_runner_installed_through_a_link(self):
+        with tempfile.TemporaryDirectory() as disk:
+            real, link = Path(disk).resolve() / "real", Path(disk).resolve() / "link"
+            real.mkdir()
+            link.symlink_to(real)
+            log = [f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(self.NOW - 60))}: Running job: test"]
+            for worker in (real, link):
+                self.processes = f"{worker}/bin/Runner.Worker spawnclient\n"
+                with self.subTest(worker=worker.name), mock.patch.object(lanes, "systemd_runners", return_value=[("r", f"{link}/", log)]):
+                    self.assertEqual([j["job"] for j in lanes.runner_services(self.NOW)[0]], ["test"])
+
     def test_it_starts_over_for_a_new_runner_and_every_hour(self):
         self.read()
         self.say(1, 100, "Running job: test")
@@ -464,6 +475,30 @@ class SlowMachine(unittest.TestCase):
         self.wake.set()
         self.hub.pause(0.2)
         self.assertTrue(self.pass_once()["asleep"]["ok"])
+
+    def test_its_finished_jobs_stay_while_it_is_off(self):
+        now = time.time()
+        said = {"a": {"jobs": [{"job": "runs"}], "recent": [{"job": "new", "result": "failure", "finished": now - 60},
+                                                             {"job": "old", "finished": now - 5 * 3600}]}, "b": {}}
+        self.hub.machines = [{"name": "a"}, {"name": "b"}]
+        self.hub.read = lambda m: said[m["name"]]
+
+        def shown(later=0):
+            with mock.patch.object(lanes.time, "time", return_value=now + later):
+                self.pass_once()
+            body = json.loads(self.hub.body)
+            return body["running"], [j["job"] for j in body["history"]], [j["job"] for j in body["recent"]]
+        self.assertEqual(shown(), (1, ["old", "new"], ["new", "old"]))
+        said["a"] = {"error": "no route to host"}
+        self.assertEqual(shown(5), (0, ["old", "new"], ["new", "old"]))
+        self.assertEqual(shown(2 * 3600)[1], ["new"])
+        said["a"] = {"recent": [{"job": "next", "finished": now}]}
+        self.assertEqual(shown(5)[1], ["next"])
+        self.hub.machines = [{"name": "b"}]
+        self.assertEqual(shown(5)[1], [])
+        said["a"] = {"error": "no route to host"}
+        self.hub.machines = [{"name": "a"}]
+        self.assertEqual(shown(5)[1], [])
 
     def test_a_machine_added_back_does_not_show_its_old_reading(self):
         self.wake.set()
