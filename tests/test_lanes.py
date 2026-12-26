@@ -57,6 +57,140 @@ class RunnerLogs(unittest.TestCase):
         self.assertEqual(lanes.running_job([]), (None, None))
 
 
+class SystemdJournal(unittest.TestCase):
+    """The agent runs every 5 seconds, so it must not read 7 hours of journal for every runner each time."""
+    NOW = float(lanes.stamp("2026-11-08 12:00:00Z"))
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        for name, value in (("STATE_DIR", Path(state.name)), ("run", self.run_command)):
+            patcher = mock.patch.object(lanes, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.journal = []            # (unit, message) in the order they were logged
+        self.units = [f"actions.runner.o-r.{n}.service" for n in "ab"]
+        self.calls = []
+        self.busy = False
+
+    def run_command(self, args, timeout=20, failed=""):
+        self.calls.append(args)
+        if args[0] == "ps":
+            return ""
+        if args[:2] == ["systemctl", "list-units"]:
+            return "".join(f"{unit} loaded active running x\n" for unit in self.units)
+        if args[:2] == ["systemctl", "show"]:
+            asked = [a for a in args if a.endswith(".service")]
+            return f"/srv/{asked[0]}\n" if "-P" in args else "\n\n".join(f"Id={u}\nWorkingDirectory=/srv/{u}" for u in asked) + "\n"
+        if "--show-cursor" in args:
+            return f"some line\n-- cursor: {len(self.journal)}\n"
+        for flag in {"--cursor", "--after-cursor"} & set(args):
+            at = int(args[args.index(flag) + 1])
+            rows = [json.dumps({"_SYSTEMD_UNIT": u, "MESSAGE": m, "__CURSOR": str(i + 1)}) + "\n"
+                    for i, (u, m) in enumerate(self.journal) if i + 1 >= at and f"_SYSTEMD_UNIT={u}" in args]
+            return "".join(rows[flag == "--after-cursor":])        # systemd before 254 skips a row, whichever it is
+        if self.busy:                   # journalctl was stopped at its time limit
+            return failed
+        return "".join(f"{m}\n" for u, m in self.journal if u == args[args.index("-u") + 1])
+
+    def say(self, unit, ago, text):
+        self.journal.append((self.units[unit], f"{time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(self.NOW - ago))}: {text}"))
+
+    def read(self, later=0):
+        """What each runner's log says now, and how many times 7 hours of journal were read for it."""
+        self.calls.clear()
+        with mock.patch.object(lanes.time, "time", return_value=self.NOW + later):
+            jobs, recent = lanes.runner_services(self.NOW + later)
+        return sorted((r["label"], r["job"], r["result"], r["finished"] - r["started"]) for r in recent), \
+            sum("--since" in call for call in self.calls)
+
+    def test_a_pass_reads_only_what_came_after_the_last(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.say(1, 400, "Running job: test")
+        a, b = "o-r.a", "o-r.b"
+        self.assertEqual(self.read(), ([(a, "build", "success", 100)], 2))
+        self.say(1, 300, "sudo: pam_unix(sudo:session): session opened")
+        self.say(1, 200, "Job test completed with result: Failed")
+        self.say(0, 100, "Running job: lint")
+        self.assertEqual(self.read(5), ([(a, "build", "success", 100), (b, "test", "failure", 200)], 0))
+        self.say(0, 50, "Job lint completed with result: Succeeded")
+        self.assertEqual(self.read(10), ([(a, "build", "success", 100), (a, "lint", "success", 50), (b, "test", "failure", 200)], 0))
+        self.assertEqual(sum(call[:2] == ["systemctl", "show"] for call in self.calls), 1)
+
+    def test_it_starts_over_for_a_new_runner_and_every_hour(self):
+        self.read()
+        self.say(1, 100, "Running job: test")
+        self.say(1, 50, "Job test completed with result: Succeeded")
+        self.units.append("actions.runner.o-r.c.service")
+        self.assertEqual(self.read(5), ([("o-r.b", "test", "success", 50)], 3))
+        self.assertEqual(self.read(10)[1], 0)
+        self.assertEqual(self.read(3700), ([("o-r.b", "test", "success", 50)], 3))
+
+    def test_a_failed_read_is_tried_again_on_the_next_pass(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.busy = True
+        self.assertEqual(self.read()[0], [])
+        self.busy = False
+        self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
+        self.assertEqual(self.read(10), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_the_first_line_after_another_services_is_not_lost(self):
+        self.journal.append(("cron.service", "a line of no runner"))
+        self.read()
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_odd_messages_are_passed_over(self):
+        self.read()
+        for odd in (None, ["one", "two"], [[27, 91], "two"], [300], list(b"\x1b[31mred\xff"), "a\u2028b"):
+            self.journal.append((self.units[0], odd))
+        cursor = len(self.journal)
+        self.read(5)
+        self.assertEqual(json.loads((lanes.STATE_DIR / "journal.json").read_text())["cursor"], str(cursor))
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.assertEqual(self.read(10), ([("o-r.a", "build", "success", 100)], 0))
+
+    def test_a_damaged_state_file_means_reading_it_all_again(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.read()
+        state = lanes.STATE_DIR / "journal.json"
+        good = json.loads(state.read_text())
+        lines = (None, self.units, {u: None for u in self.units}, {u: [1] for u in self.units}, {u: ["x"] for u in self.units})
+        for damage in [{"lines": bad} for bad in lines] + [{"cursor": bad} for bad in (None, "", 1, ["1"])] + [{"since": "now"}]:
+            with self.subTest(damage):
+                state.write_text(json.dumps({**good, **damage}))
+                self.assertEqual(self.read(5), ([("o-r.a", "build", "success", 100)], 2))
+
+    def test_a_full_disk_does_not_collect_files(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+
+        def full(handle, mode):
+            os.close(handle)
+            out = mock.MagicMock()
+            out.__enter__.return_value.write.side_effect = OSError(28, "No space left on device")
+            return out
+        with mock.patch.object(lanes, "open", full, create=True):
+            for later in range(3):
+                self.assertEqual(self.read(later), ([("o-r.a", "build", "success", 100)], 2))
+        self.assertEqual(list(lanes.STATE_DIR.iterdir()), [])
+
+    def test_jobs_older_than_the_window_are_forgotten(self):
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        state = lanes.STATE_DIR / "journal.json"
+        self.read()
+        self.say(0, -7 * 3600, "Running job: lint")
+        state.write_text(json.dumps({**json.loads(state.read_text()), "since": self.NOW + 7 * 3600}))
+        self.assertEqual(self.read(7 * 3600), ([], 0))
+        self.assertEqual([line[22:] for line in json.loads(state.read_text())["lines"][self.units[0]]], ["Running job: lint"])
+
+
 class Links(unittest.TestCase):
     def test_only_web_links_pass(self):
         self.assertEqual(lanes.web_url("https://github.com/a/b"), "https://github.com/a/b")
@@ -75,6 +209,37 @@ class Sources(unittest.TestCase):
             lanes.run_source("echo '[1, 2]'")
         with self.assertRaises(ValueError):
             lanes.run_source("echo not json")
+
+    def agent(self, *said):
+        """What the agent prints when its sources print these objects."""
+        config = {"runner_services": False, "sources": [f"echo '{json.dumps(s)}'" for s in said]}
+        with mock.patch.object(lanes, "read_toml", return_value=config), \
+                mock.patch.object(lanes, "usage", return_value={}):
+            return lanes.agent()
+
+    def test_a_bad_list_only_adds_a_warning(self):
+        good = {"jobs": [{"job": "a"}], "note": "hi"}
+        for key in ("jobs", "recent", "machines"):
+            for bad in (None, {"job": "b"}, "text"):
+                snap = self.agent(good, {key: bad}, {"machines": [{"name": "cloud"}]})
+                self.assertEqual((snap["jobs"], snap["recent"], snap["machines"], snap["note"]),
+                                 ([{"job": "a"}], [], [{"name": "cloud"}], "hi"))
+                self.assertEqual(len(snap["errors"]), 1)
+                self.assertIn(f"skipped bad {key}", snap["errors"][0])
+
+    def test_one_bad_entry_does_not_drop_the_good_ones(self):
+        now = int(time.time())
+        snap = self.agent({"jobs": [5, {"job": "a"}],
+                           "recent": [{"job": "b", "finished": None}, {"job": "c", "finished": now}, {"job": "old", "finished": 1}]})
+        self.assertEqual((snap["jobs"], snap["recent"]), ([{"job": "a"}], [{"job": "c", "finished": now}]))
+        self.assertEqual([e.rsplit(": ", 1)[1] for e in snap["errors"]], ["skipped bad jobs", "skipped bad recent"])
+
+    def test_a_source_adds_its_own_errors(self):
+        snap = self.agent({"jobs": None}, {"errors": None}, {"errors": ["disk full"]}, {"error": "no login"})
+        self.assertNotIn("error", snap)
+        self.assertEqual(len(snap["errors"]), 3)
+        self.assertEqual(snap["errors"][1], "disk full")
+        self.assertIn("no login", snap["errors"][2])
 
 
 class HubMerge(unittest.TestCase):
@@ -240,6 +405,28 @@ class MachineUsage(unittest.TestCase):
         self.assertEqual(cpu, 25.0)
         self.assertEqual([(t["pid"], t["cpu"]) for t in top], [(13, 80), (10, 50), (11, 20)])
         self.assertEqual(top[0]["name"], "python3 job13.py")
+
+    def test_two_agents_at_once_do_not_share_a_file(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)), \
+                mock.patch.object(lanes.time, "sleep"), \
+                mock.patch.object(lanes, "linux_ticks", side_effect=[(0, 0, 1.0, {})] + [(n, 10, 1.0, {}) for n in range(1, 9)]):
+            def busy():
+                return json.loads(Path(state, "cpu.json").read_text())["busy"]
+            lanes.usage_linux()
+            real, during = os.replace, []
+
+            def replace(*args):         # the other agent runs from start to end just before this one's file is put in place
+                if not during:
+                    during.append(True)
+                    lanes.usage_linux()
+                    during.append(busy())
+                real(*args)
+            with mock.patch.object(os, "replace", replace), mock.patch.object(Path, "replace", lambda *a: replace(*a)):
+                lanes.usage_linux()
+            self.assertEqual((during[1], busy()), (3, 2))
+            with mock.patch.object(os, "replace", side_effect=OSError), mock.patch.object(Path, "replace", side_effect=OSError):
+                lanes.usage_linux()
+            self.assertEqual(os.listdir(state), ["cpu.json"])
 
     def test_nvidia_gpus_are_read(self):
         if not hasattr(lanes, "gpus"):

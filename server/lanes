@@ -27,6 +27,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -134,26 +135,85 @@ def running_job(events: list) -> tuple:
     return None, None
 
 
-def run(args: list, timeout: float = 20) -> str:
+def run(args: list, timeout: float = 20, failed: str | None = "") -> str:
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return failed
 
 
-def systemd_runners() -> list:
+def save_state(name: str, state: dict) -> None:
+    """Keep something for the next pass. Two agents can run at once, so each writes a file of its own first."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        handle, temp = tempfile.mkstemp(prefix=f"{name}.", dir=STATE_DIR)
+        try:
+            with open(handle, "w") as out:
+                out.write(json.dumps(state))
+            os.replace(temp, STATE_DIR / name)
+        except OSError:
+            os.unlink(temp)
+    except OSError:
+        pass
+
+
+def journal_lines(units: list, now: float) -> dict:
+    """{unit: the job lines its runner printed in the last 7 hours}. Reading 7 hours of journal for every runner is the
+    dearest thing the agent does, so it keeps what it read: a pass asks only for what came after the last line it saw,
+    for all runners at once. Every hour, and when the runners change, it reads the 7 hours again."""
+    hours, changed = RECENT_S // 3600 + 1, True
+    try:
+        kept = json.loads((STATE_DIR / "journal.json").read_text())
+        known = (list(kept["lines"].keys()) == units and 0 <= now - kept["since"] < 3600 and kept["cursor"]
+                 and isinstance(kept["cursor"], str) and all(LOG_LINE.search(line.rstrip()) for said in kept["lines"].values() for line in said))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        known = False
+    if known:
+        lines, cursor = kept["lines"], kept["cursor"]
+        # Not --after-cursor: systemd 252 (Debian 12) then skips the first new line when the cursor is at a line of a unit
+        # that is not one of these.
+        for row in run(["journalctl", "--no-pager", "-q", "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_UNIT",
+                        "--cursor", cursor, *(f"_SYSTEMD_UNIT={unit}" for unit in units)]).splitlines():
+            try:
+                entry = json.loads(row)
+                cursor, unit, line = entry["__CURSOR"], entry["_SYSTEMD_UNIT"], entry["MESSAGE"]
+                if not isinstance(line, str):   # a list of byte values, where some can't be printed; null when very long
+                    line = bytes(line).decode("utf-8", "replace")
+            except (ValueError, KeyError, TypeError):
+                continue
+            # The line at the cursor, or one printed while the 7 hours were being read, is there already.
+            if LOG_LINE.search(line.rstrip()) and line not in lines[unit]:
+                lines[unit].append(line)
+        changed = cursor != kept["cursor"]
+    else:
+        kept, lines = {"since": now}, {}
+        cursor = run(["journalctl", "--no-pager", "-q", "-n", "1", "-o", "cat", "--show-cursor"]).rpartition("-- cursor: ")[2].strip()
+        for unit in units:
+            printed = run(["journalctl", "--no-pager", "-o", "cat", "-u", unit, "--since", f"-{hours}h"], failed=None)
+            lines[unit] = [line for line in (printed or "").splitlines() if LOG_LINE.search(line.rstrip())]
+            if printed is None:                 # it took too long: keep nothing, and read it all again on the next pass
+                changed = False
+    oldest = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(now - hours * 3600))
+    lines = {unit: [line for line in said if LOG_LINE.search(line.rstrip())[1] >= oldest] for unit, said in lines.items()}
+    if changed:
+        save_state("journal.json", {**kept, "cursor": cursor, "lines": lines})
+    return lines
+
+
+def systemd_runners(now: float) -> list:
     """(name, folder, log lines) for GitHub runners installed as systemd services (`svc.sh install` on Linux names
     them actions.runner.*). Their output is in the system journal."""
-    found = []
     units = [line.split()[0] for line in run(["systemctl", "list-units", "--all", "--plain", "--no-legend",
                                               "actions.runner.*.service"]).splitlines() if line.strip()]
-    for unit in units:
-        folder = run(["systemctl", "show", "-P", "WorkingDirectory", unit], 10).strip()
-        if folder:
-            lines = run(["journalctl", "--no-pager", "-o", "cat", "-u", unit,
-                         "--since", f"-{RECENT_S // 3600 + 1}h"]).splitlines()
-            found.append((unit.removeprefix("actions.runner.").removesuffix(".service"), folder, lines))
-    return found
+    if not units:
+        return []
+    folders = {}
+    for about in run(["systemctl", "show", "-p", "Id,WorkingDirectory", *units], 10).split("\n\n"):
+        facts = dict(line.split("=", 1) for line in about.splitlines() if "=" in line)
+        folders[facts.get("Id")] = facts.get("WorkingDirectory", "").strip()
+    units = [unit for unit in units if folders.get(unit)]
+    lines = journal_lines(units, now) if units else {}
+    return [(unit.removeprefix("actions.runner.").removesuffix(".service"), folders[unit], lines[unit]) for unit in units]
 
 
 def launchd_runners() -> list:
@@ -182,7 +242,7 @@ def launchd_runners() -> list:
 
 def runner_services(now: float) -> tuple:
     """Jobs from GitHub runners installed as services."""
-    found = launchd_runners() if sys.platform == "darwin" else systemd_runners()
+    found = launchd_runners() if sys.platform == "darwin" else systemd_runners(now)
     workers = [line for line in run(["ps", "axww", "-o", "command="]).splitlines() if "Runner.Worker" in line]
     jobs, recent = [], []
     for service, folder, lines in found:
@@ -223,6 +283,16 @@ def run_source(command: str) -> dict:
     if not isinstance(extra, dict):
         raise ValueError("not a JSON object")
     return extra
+
+
+def entries(said: dict, key: str) -> list:
+    """The entries of a list a source or an agent printed, without anything in it that isn't an object."""
+    listed = said.get(key)
+    return [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
+
+
+def is_number(value) -> bool:
+    return isinstance(value, (int, float))
 
 
 def mem_total_gib() -> float | None:
@@ -311,13 +381,7 @@ def usage_linux() -> tuple:
         time.sleep(0.5)
         now = time.time()
     busy, total, uptime, procs = linux_ticks()
-    try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        (STATE_DIR / "cpu.json.new").write_text(json.dumps({"t": now, "busy": busy, "total": total, "uptime": uptime,
-                                                            "procs": procs}))
-        (STATE_DIR / "cpu.json.new").replace(state)
-    except OSError:
-        pass
+    save_state("cpu.json", {"t": now, "busy": busy, "total": total, "uptime": uptime, "procs": procs})
     cpu = round(100 * (busy - last["busy"]) / max(1, total - last["total"]), 1)
     hz, seconds = os.sysconf("SC_CLK_TCK"), max(0.1, now - last["t"])
     since = last.get("uptime", uptime) * hz
@@ -451,9 +515,18 @@ def agent() -> dict:
         except (subprocess.TimeoutExpired, ValueError, OSError) as error:
             snap["errors"].append(f"source {command!r} failed: {type(error).__name__}")
             continue
-        snap["jobs"] += extra.pop("jobs", [])
-        snap["recent"] += [r for r in extra.pop("recent", []) if now - r.get("finished", 0) < RECENT_S]
-        snap["machines"] += extra.pop("machines", [])
+        jobs, machines = entries(extra, "jobs"), entries(extra, "machines")
+        recent = [r for r in entries(extra, "recent") if is_number(r.get("finished"))]
+        for key, good in (("jobs", jobs), ("recent", recent), ("machines", machines)):
+            if extra.pop(key, []) != good:
+                snap["errors"].append(f"source {command!r}: skipped bad {key}")
+        own = extra.pop("errors", None)
+        snap["errors"] += own if isinstance(own, list) else [str(own)] if own else []
+        if error := extra.pop("error", None):       # left in, it would mark the whole machine as failed
+            snap["errors"].append(f"source {command!r} failed: {error}")
+        snap["jobs"] += jobs
+        snap["recent"] += [r for r in recent if now - r["finished"] < RECENT_S]
+        snap["machines"] += machines
         snap.update(extra)          # anything else describes this machine: slots, note, ...
     return snap
 
