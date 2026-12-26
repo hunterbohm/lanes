@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -293,6 +294,29 @@ class HubMerge(unittest.TestCase):
         with mock.patch.object(lanes, "run_source", side_effect=ValueError), mock.patch("sys.stderr"):
             hub.list_machines(time.time())
         self.assertEqual(hub.machines, [{"name": "old"}])
+
+
+class AgentOverSsh(unittest.TestCase):
+    def read(self, stdout, stderr=b"", machine=None):
+        with mock.patch.object(lanes.subprocess, "run", return_value=mock.Mock(stdout=stdout, stderr=stderr)) as ran:
+            snap = lanes.Hub({"machines": []}).read({"name": "m", "ssh": "m", **(machine or {})})
+        return snap, ran.call_args[0][0][-1]
+
+    def test_the_hub_asks_for_a_packed_answer_and_reads_either_kind(self):
+        said = json.dumps({"load": 1.5, "note": "café"}).encode()
+        self.assertEqual(self.read(gzip.compress(said)), ({"load": 1.5, "note": "café"}, "~/.local/bin/lanes agent --gzip"))
+        self.assertEqual(self.read(said)[0], {"load": 1.5, "note": "café"})            # an older agent
+        self.assertEqual(self.read(said, machine={"command": "my-agent"})[1], "my-agent")
+        for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense"):
+            self.assertEqual(self.read(broken, b"bash: lanes: not found\n")[0], {"error": "agent failed: bash: lanes: not found"})
+
+    def test_the_agent_packs_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "XDG_STATE_HOME": tmp, "XDG_CONFIG_HOME": tmp}
+            plain, packed = (subprocess.run([sys.executable, str(ROOT / "server" / "lanes"), "agent", *more], capture_output=True,
+                                            env=env, timeout=30).stdout for more in ([], ["--gzip"]))
+        self.assertEqual(json.loads(plain)["version"], lanes.VERSION)
+        self.assertEqual(json.loads(gzip.decompress(packed)).keys(), json.loads(plain).keys())
 
 
 class Server(unittest.TestCase):

@@ -4,7 +4,7 @@
   lanes agent              print this machine's CI as JSON: the job each runner service (systemd on Linux, launchd on
                            macOS) is running, the jobs that finished in the last 6 hours, load, memory, CPU %, the
                            busiest programs, GPUs, temperatures, and whatever the sources in
-                           ~/.config/lanes/agent.toml add.
+                           ~/.config/lanes/agent.toml add. With --gzip, packed.
   lanes hub [CONFIG]       every 5 seconds, run the agent on each machine in CONFIG (default ~/.config/lanes/hub.toml;
                            over SSH for remote ones) and serve the charts page at http://127.0.0.1:8792/ and the data
                            at /status.json. The Lanes menu bar app shows the page. The machine list can come from a
@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 try:
     import tomllib
 except ImportError:      # Python before 3.11: only `lanes demo` works
@@ -1322,20 +1323,21 @@ class Hub:
     def read(self, machine: dict) -> dict:
         if not machine.get("ssh"):
             return agent()
-        command = machine.get("command", "~/.local/bin/lanes agent")
+        # An agent from before --gzip ignores it and sends plain JSON.
+        command = machine.get("command", "~/.local/bin/lanes agent --gzip")
         ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
                "-o", "ControlPath=~/.ssh/lanes-%C", "-o", "ControlPersist=300", *shlex.split(machine.get("ssh_options", "")),
                "--", machine["ssh"], command]
         try:
-            out = subprocess.run(ssh, capture_output=True, text=True, timeout=25)
+            out = subprocess.run(ssh, capture_output=True, timeout=25)
         except subprocess.TimeoutExpired:
             return {"error": "no answer in 25 seconds"}
         except OSError as error:
             return {"error": f"can't run ssh: {error.strerror}"}
         try:
-            snap = json.loads(out.stdout)
-        except ValueError:
-            reason = (out.stderr.strip().splitlines() or ["no output"])[-1][:160]
+            snap = json.loads(gzip.decompress(out.stdout) if out.stdout.startswith(b"\x1f\x8b") else out.stdout)
+        except (ValueError, OSError, EOFError, zlib.error):
+            reason = (out.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1][:160]
             return {"error": f"agent failed: {reason}"}
         return snap if isinstance(snap, dict) else {"error": "agent sent something other than a JSON object"}
 
@@ -1767,7 +1769,11 @@ def demo() -> None:
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["agent"]:
-        print(json.dumps(agent()))
+        said = json.dumps(agent())
+        if "--gzip" in args:            # how the hub asks: the 6 hours of jobs in every answer pack to a twelfth
+            sys.stdout.buffer.write(gzip.compress(said.encode()))
+        else:
+            print(said)
     elif args[:1] == ["hub"] and len(args) <= 2:
         hub(args[1] if len(args) == 2 else None)
     elif args == ["demo"]:
