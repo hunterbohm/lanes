@@ -194,6 +194,11 @@ class SystemdJournal(unittest.TestCase):
         self.assertEqual([line[22:] for line in json.loads(state.read_text())["lines"][self.units[0]]], ["Running job: lint"])
 
 
+class Commands(unittest.TestCase):
+    def test_a_byte_that_is_not_text_does_not_stop_the_agent(self):
+        self.assertEqual(lanes.run(["printf", r"Running job: caf\351\n"]), "Running job: caf\ufffd\n")
+
+
 class Links(unittest.TestCase):
     def test_only_web_links_pass(self):
         self.assertEqual(lanes.web_url("https://github.com/a/b"), "https://github.com/a/b")
@@ -249,6 +254,12 @@ class Sources(unittest.TestCase):
         self.assertEqual((snap["jobs"], snap["recent"]), ([{"job": "a"}], [{"job": "c", "finished": now}]))
         self.assertEqual([e.rsplit(": ", 1)[1] for e in snap["errors"]], ["skipped bad jobs", "skipped bad recent"])
 
+    def test_one_command_in_place_of_a_list_is_run(self):
+        with mock.patch.object(lanes, "read_toml", return_value={"runner_services": False, "sources": """echo '{"note": "hi"}'"""}), \
+                mock.patch.object(lanes, "usage", return_value={}):
+            snap = lanes.agent()
+        self.assertEqual((snap["note"], snap["errors"]), ("hi", []))
+
     def test_a_source_adds_its_own_errors(self):
         snap = self.agent({"jobs": None}, {"errors": None}, {"errors": ["disk full"]}, {"error": "no login"})
         self.assertNotIn("error", snap)
@@ -301,6 +312,17 @@ class HubMerge(unittest.TestCase):
                                "recent": [{"job": "c", "started": "noon", "finished": 7}, 7, {"job": "d", "finished": "noon"}]}}, [{"name": "a"}])
         self.assertEqual([(j["job"], j["since"]) for j in body["machines"][0]["jobs"]], [("a", None), ("b", 5)])
         self.assertEqual([(r["job"], r["started"]) for r in body["history"]], [("c", None)])
+
+    def test_the_menu_bar_app_can_read_whatever_a_source_says(self):
+        body = self.hub({"a": {"hot": True, "jobs": [{"job": "a", "state": 1, "result": False, "finished": "noon"}, {"job": "b", "state": "starting"}],
+                               "recent": [{"job": "c", "result": 0, "finished": 7}, {"job": "d", "result": "success", "finished": True}],
+                               "machines": [{"name": "cloud", "hot": 95}, {"name": "attic", "hot": "Fan stopped"}]}}, [{"name": "a"}])
+        own, cloud, attic = body["machines"]
+        self.assertEqual((own.get("hot"), cloud.get("hot"), attic["hot"]), (None, None, "Fan stopped"))
+        self.assertEqual([{k: j.get(k) for k in ("job", "state", "result", "finished")} for j in own["jobs"]],
+                         [{"job": "a", "state": None, "result": None, "finished": None}, {"job": "b", "state": "starting", "result": None, "finished": None}])
+        self.assertEqual([(r["job"], r.get("result")) for r in body["history"]], [("c", None)])
+        self.assertEqual((body["running"], body["starting"]), (1, 1))
 
     def test_the_hubs_own_broken_agent_shows_as_failed(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "STATE_DIR", Path(folder)), \
@@ -1011,6 +1033,26 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertEqual(state(self.poll(poller, down(), OSError(), at=3000)), (2, False, "alice: HTTP 502; bob: OSError", 1000))
         self.assertEqual(state(self.poll(poller, alice, bob, at=4000)), (2, True, None, 4000))
 
+    def test_one_name_in_place_of_a_list_is_one_name(self):
+        poller = lanes.PullRequestPoller({"owners": "alice", "exclude_repos": "alice/old-*", "token_command": ""})
+        self.assertEqual((poller.owners, poller._is_excluded_repo("alice/old-app"), poller._is_excluded_repo("alice/app")), (["alice"], True, False))
+        self.assertEqual(lanes.PullRequestPoller({"owners": 5}).owners, [])
+
+    def test_text_shows_as_people_wrote_it(self):
+        self.assertEqual(lanes.extract_pr_summary("## Summary\nTabs &amp; panels:&nbsp;&lt;b&gt; stays\n")[0], "Tabs & panels: <b> stays")
+        link = "https://github.com/user-attachments/assets/shot-abcdef"
+        for body in (f"![Before &amp; after]({link})", f'<img alt="Before &amp; after" src="{link}">'):
+            self.assertEqual(lanes.extract_pr_media(body, [], ["alice"])[0]["label"], "Before & after")
+
+    def test_only_so_many_attachments_of_a_pr_are_looked_up(self):
+        asked = []
+        poller = self.poller_with([], lambda url, **more: (asked.append(url), (502, {}, None))[1])
+        comments = {"nodes": [{"body": " ".join(f"https://github.com/user-attachments/assets/{i}-{n}-abcdef" for n in range(500))} for i in range(3)]}
+        poller._query_owner = lambda *a: [self.pr(1, comments=comments), self.pr(2, comments=comments)]
+        poller.refresh()
+        self.assertEqual([len(pr["media"]) for pr in json.loads(poller.body)["prs"]], [12, 12])
+        self.assertEqual((len(asked), len(set(asked))), (40, 40))
+
     def test_max_prs_goes_up_to_200(self):
         for asked, fetched in ((None, 120), (10, 40), (200, 200), (900, 200)):
             poller = lanes.PullRequestPoller({"owners": ["alice"], "max_prs": asked, "token_command": ""})
@@ -1072,7 +1114,7 @@ class PullRequestsAndMedia(unittest.TestCase):
             poller.refresh()
         self.assertEqual(sum("gone" in url for url in asked), 1)
         for passing in ("hiccup", "too-many"):                                  # GitHub's own trouble, a rate limit: retried
-            self.assertGreaterEqual(sum(passing in url for url in asked), 3)
+            self.assertEqual(sum(passing in url for url in asked), 3)
         now = time.time()
         with mock.patch.object(lanes.time, "time", return_value=now + 3600):
             poller._token_at = now + 3600

@@ -628,6 +628,7 @@
   const hourFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric' });
   const app = document.getElementById('app');
   const tip = document.getElementById('tip');
+  let tipAt = null;                            // where the mouse is while a tip shows
   const NS = 'http://www.w3.org/2000/svg';
   let status = null;
   let problem = null;
@@ -1013,6 +1014,7 @@
     const [first, ...rest] = text.split('\n');
     tip.replaceChildren(el('b', { text: first }), rest.length ? `\n${rest.join('\n')}` : '');
     tip.style.opacity = 1;
+    tipAt = { clientX: ev.clientX, clientY: ev.clientY, bubbles: true };
     const r = tip.getBoundingClientRect();
     let left = ev.clientX + 12, top = ev.clientY + 14;
     if (left + r.width > innerWidth - 6) left = ev.clientX - r.width - 12;
@@ -1020,7 +1022,7 @@
     tip.style.left = `${Math.max(6, left)}px`;
     tip.style.top = `${Math.max(6, top)}px`;
   }
-  function hideTip() { tip.style.opacity = 0; }
+  function hideTip() { tip.style.opacity = 0; tipAt = null; }
 
   function freshness() {
     const age = status ? Date.now() / 1000 - status.updated : 0;
@@ -1182,10 +1184,10 @@
     };
     const free = m.memFreeGiB, total = m.memGiB;
     const memNow = free != null && total ? (100 * (total - free)) / total : null;
-    const gpu = (m.gpus || [])[0];
+    const gpus = (m.gpus || []).map((g) => g.busy).filter((busy) => busy != null);
     const multi = el('div', { class: 'multi' }, ...[
       chart('CPU', 'cpu', m.cpu, pct),
-      gpu ? chart('GPU', 'gpu', gpu.busy, pct) : null,
+      gpus.length ? chart('GPU', 'gpu', Math.max(...gpus), pct) : null,
       chart('Memory', 'mem', memNow, pct),
       chart('Heat', 'temp', m.cpuTemp, deg, { lo: 30, hi: 100, marks: [{ v: HOT_C, color: 'var(--bad)' }],
         stroke: m.cpuTemp >= HOT_C ? 'var(--bad)' : c }),
@@ -1228,7 +1230,7 @@
             hotNow ? 'var(--bad)' : heat >= WARM_C ? 'var(--warn)' : 'var(--ink-3)', hotNow ? 'bad' : null),
         ];
       }
-      const row = el('div', { class: 'mt-row', role: 'button', tabindex: 0, 'aria-expanded': String(opened.has(m.name)), title: m.ok ? 'Its last 2 hours' : null },
+      const row = el('div', { class: 'mt-row', role: 'button', tabindex: 0, 'data-k': `machine:${m.name}`, 'aria-expanded': String(opened.has(m.name)), title: m.ok ? 'Its last 2 hours' : null },
         name, ...cells, el('div', { class: 'chev', text: '▶' }));
       const toggle = () => { opened.has(m.name) ? opened.delete(m.name) : opened.add(m.name); saveOpened(); render(); };
       row.addEventListener('click', toggle);
@@ -1267,7 +1269,7 @@
       el('div', { class: 'foot' }, el('a', link(''), 'Open full dashboard', icon('ext')),
         s && s.open ? el('a', { ...link('#prs'), text: `${plural(s.open, 'PR')}${s.with_proof ? ` · ${s.with_proof} with proof` : ''}` }) : null,
         el('span', { text: 'Esc to close' })));
-    app.replaceChildren(...kids);
+    keepFocus(app, () => app.replaceChildren(...kids));
   }
 
   // ---- the dashboard: the page in a browser tab. Three views behind tabs: pull requests with their proof, live CI
@@ -1308,10 +1310,11 @@
   // survived, else the new node carrying the same data-k.
   function keepFocus(root, rebuild) {
     const was = root.contains(document.activeElement) ? document.activeElement : null;
-    const key = was && was.dataset ? was.dataset.k : null;
+    const keyOf = (n) => n.dataset.k || n.getAttribute('href');
+    const key = was && was.dataset ? keyOf(was) : null;
     rebuild();
     if (!was || document.activeElement === was) return;
-    const next = was.isConnected ? was : key ? [...root.querySelectorAll('[data-k]')].find((n) => n.dataset.k === key) : null;
+    const next = was.isConnected ? was : key ? [...root.querySelectorAll('[data-k], a[href]')].find((n) => keyOf(n) === key) : null;
     if (next) next.focus({ preventScroll: true });
   }
 
@@ -2222,13 +2225,19 @@
   }
 
   function render() {
+    const was = tipAt;
     hideTip();
     if (status) names = status.machines.map((m) => m.name);
-    if (!host) { renderDashboard(); return; }
-    if (!status) app.replaceChildren(hubProblem());
-    else renderCompact(Date.now() / 1000);
-    freshness();
-    reportHeight();
+    if (!host) renderDashboard();
+    else {
+      if (!status) app.replaceChildren(hubProblem());
+      else renderCompact(Date.now() / 1000);
+      freshness();
+      reportHeight();
+    }
+    if (was && document.documentElement.matches(':hover')) {       // what the tip was about has just been drawn again
+      document.elementFromPoint(was.clientX, was.clientY)?.dispatchEvent(new MouseEvent('mousemove', was));
+    }
   }
 
   async function refresh() {
