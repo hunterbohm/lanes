@@ -1054,6 +1054,10 @@ query($q: String!, $first: Int!, $after: String) {
 """
 
 
+class GitHubError(Exception):
+    """GitHub answered, but with an error in place of the pull requests."""
+
+
 class PullRequestPoller:
     """Background GitHub GraphQL poller for open PRs + SSRF-safe media proxy for private proof videos/images."""
 
@@ -1187,9 +1191,17 @@ class PullRequestPoller:
             if resp.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
             data = json.loads(raw.decode("utf-8", "replace"))
+        # A rate limit or a timeout is HTTP 200 too, with `errors` and no `search`. An error about one PR (such as an
+        # organization that wants a single sign-on) leaves a null in `nodes`, and the others are good.
         search = (data.get("data") or {}).get("search") or {}
         nodes = [n for n in (search.get("nodes") or [])
                  if isinstance(n, dict) and n.get("number") and (n.get("repository") or {}).get("nameWithOwner")]
+        errors = data.get("errors") or []
+        if not search or errors and not nodes and not after:
+            said = (errors or [data])[0].get("message") or "no pull requests in the answer"
+            raise GitHubError(said.split(". ")[0][:160])
+        if errors:
+            print(f"pr refresh {owner}: some left out: {errors[0]}", file=sys.stderr, flush=True)
         page_info = search.get("pageInfo") or {}
         next_cursor = page_info.get("endCursor") if page_info.get("hasNextPage") else None
         return nodes, next_cursor
@@ -1292,6 +1304,9 @@ class PullRequestPoller:
                     token = self.get_token(force=True)
                 errors.append(f"{owner}: HTTP {err.code}")
                 print(f"pr refresh {owner} failed: HTTP {err.code}", file=sys.stderr, flush=True)
+            except GitHubError as err:
+                errors.append(f"{owner}: {err}")
+                print(f"pr refresh {owner} failed: {err}", file=sys.stderr, flush=True)
             except Exception as err:
                 errors.append(f"{owner}: {type(err).__name__}")
                 print(f"pr refresh {owner} failed: {err!r}", file=sys.stderr, flush=True)

@@ -930,6 +930,39 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertNotIn("Authorization", seen_headers[1][1])
         self.assertEqual(seen_headers[1][1].get("Range"), "bytes=0-3")
 
+    def pr(self, number, body="ok", **more):
+        return {"number": number, "title": f"PR {number}", "body": body, "repository": {"nameWithOwner": "alice/app"}, **more}
+
+    def poll(self, poller, *said, at=None):
+        """One pass of the poller with these answers from GitHub, one per page, and what the hub then serves."""
+        poller._token, poller._token_at = "tok", time.time() + 86400
+        answers = [io.BytesIO(json.dumps(s).encode()) if isinstance(s, dict) else s for s in said]
+        for answer in answers:
+            answer.headers = {}
+        with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
+                mock.patch.object(lanes.time, "time", return_value=at or time.time()):
+            poller.refresh()
+        return json.loads(poller.body)
+
+    def answer(self, *nodes, **more):
+        return {"data": {"search": {"nodes": nodes, "pageInfo": {}}}, **more}
+
+    def test_an_error_in_place_of_the_list_keeps_the_last_one(self):
+        limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded. Please include the request ID 77."}]
+        for said in ({"errors": limited}, {"data": None, "errors": limited}, {"data": {"search": None}, "errors": limited},
+                     {"message": "API rate limit exceeded. Please wait."}, self.answer(None, None, errors=limited)):
+            with self.subTest(said):
+                poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+                self.assertEqual(self.poll(poller, said)["error"], "alice: API rate limit exceeded")
+                self.assertEqual(self.poll(poller, self.answer(self.pr(1), self.pr(2)))["total"], 2)
+                self.assertEqual(self.poll(poller, said)["total"], 2)
+
+    def test_an_error_about_one_pr_keeps_the_others(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        blocked = [{"type": "FORBIDDEN", "path": ["search", "nodes", 0], "message": "Resource protected by organization SAML enforcement."}]
+        body = self.poll(poller, self.answer(None, self.pr(2), self.pr(3), errors=blocked))
+        self.assertEqual(([pr["number"] for pr in body["prs"]], body["ok"], body["error"]), ([3, 2], True, None))
+
     def poller_with(self, links, open_media):
         body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)
         poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
