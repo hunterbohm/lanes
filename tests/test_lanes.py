@@ -1051,6 +1051,19 @@ class PullRequestsAndMedia(unittest.TestCase):
                 body = self.poll(poller, self.answer(self.pr(1), self.pr(2, **odd), self.pr(3)))
                 self.assertEqual(([pr["number"] for pr in body["prs"]], body["error"]), ([3, 1], "alice/app#2: AttributeError"))
 
+    def test_github_is_asked_rarely_until_a_page_asks_for_the_list(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller.refresh_s, polls = 0.01, threading.Semaphore(0)
+        poller.refresh = polls.release
+        with mock.patch.object(lanes, "PR_QUIET_S", 60):
+            threading.Thread(target=poller.loop, daemon=True).start()
+            self.assertTrue(polls.acquire(timeout=5))
+            self.assertFalse(polls.acquire(timeout=0.1), "it asked again with nobody looking")
+            self.assertEqual(poller.listed(), poller.body)
+            for _ in range(3):
+                self.assertTrue(polls.acquire(timeout=5), "a page shows the list, and it still waited")
+            poller.refresh = mock.Mock(side_effect=SystemExit)      # ends the thread
+
     def test_bots_are_the_authors_github_calls_bots(self):
         self.assertIn("author { __typename login }", lanes.PR_GRAPHQL_QUERY)
         poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})

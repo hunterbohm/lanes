@@ -57,6 +57,8 @@ ANSWER_S = SOURCE_S + 10         # and a machine this long to answer over SSH: a
 LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
+PR_QUIET_S = 600                # and while no page shows the list
+PR_LOOKING_S = 60               # an open page asks for it every 30 seconds
 PROBES_AT_ONCE = 16
 PROBE_AGAIN_S = 600             # an attachment GitHub doesn't find (deleted, or not ours to read) is asked about again after this
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
@@ -1126,6 +1128,8 @@ class PullRequestPoller:
         self._good_at: dict[str, int] = {}          # owner -> when its list was last read
         self._errors: list[str] = []                # what went wrong in this pass
         self._listed_media: set[str] = set()        # the `src` of every proof image and video in the list
+        self._wanted = threading.Event()            # set when a page asks for the list
+        self._wanted_at = float("-inf")
         self.summary: dict | None = (
             {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": None}
             if self.owners else None
@@ -1436,6 +1440,15 @@ class PullRequestPoller:
             except Exception as error:
                 print(f"pr refresh failed: {error!r}", file=sys.stderr, flush=True)
             time.sleep(self.refresh_s)
+            self._wanted.clear()
+            if time.monotonic() - self._wanted_at > PR_LOOKING_S:
+                self._wanted.wait(PR_QUIET_S - self.refresh_s)
+
+    def listed(self) -> bytes:
+        """What `/prs.json` answers. After a quiet time, asking also starts a poll."""
+        self._wanted_at = time.monotonic()
+        self._wanted.set()
+        return self.body
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1813,7 +1826,7 @@ def hub(path: str | None) -> None:
         config.get("listen", "127.0.0.1"),
         int(config.get("port", 8792)),
         config.get("hosts", []),
-        prs_source=(lambda: prs.body) if prs else None,
+        prs_source=prs.listed if prs else None,
         media_handler=media_handler if prs else None,
     )
 
