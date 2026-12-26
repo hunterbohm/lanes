@@ -1304,6 +1304,16 @@ class PullRequestPoller:
 # hub: every machine, served as one page
 
 
+def unpack(answer: bytes):
+    """What an agent sent over SSH, packed or not. A few packed KB can hold gigabytes, so it stops at 64 MB."""
+    if answer.startswith(b"\x1f\x8b"):
+        packed = zlib.decompressobj(wbits=31)
+        answer = packed.decompress(answer, 64 << 20)
+        if not packed.eof:
+            raise ValueError("cut off, or far too long")
+    return json.loads(answer)
+
+
 class Hub:
     """The latest picture of every machine, refreshed in the background so a request never waits on SSH."""
 
@@ -1340,8 +1350,8 @@ class Hub:
         except OSError as error:
             return {"error": f"can't run ssh: {error.strerror}"}
         try:
-            snap = json.loads(gzip.decompress(out.stdout) if out.stdout.startswith(b"\x1f\x8b") else out.stdout)
-        except (ValueError, OSError, EOFError, zlib.error):
+            snap = unpack(out.stdout)
+        except (ValueError, zlib.error):
             # A forced terminal garbles a packed answer, and a key may allow only the old command: ask the other way next
             # time. 255 is ssh's own failure, such as a machine that is off.
             if out.returncode != 255:

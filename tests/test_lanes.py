@@ -308,7 +308,8 @@ class AgentOverSsh(unittest.TestCase):
         self.assertEqual(self.read(gzip.compress(said)), ({"load": 1.5, "note": "café"}, "~/.local/bin/lanes agent --gzip"))
         self.assertEqual(self.read(said)[0], {"load": 1.5, "note": "café"})            # an older agent
         self.assertEqual(self.read(said, machine={"command": "my-agent"})[1], "my-agent")
-        for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense"):
+        huge = gzip.compress(b'{"note": "' + b" " * (70 << 20) + b'"}', 1)
+        for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense", huge):
             self.assertEqual(self.read(broken, b"bash: lanes: not found\n")[0], {"error": "agent failed: bash: lanes: not found"})
 
     def test_a_machine_that_cannot_send_a_packed_answer_is_asked_for_plain_json(self):
