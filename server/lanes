@@ -294,8 +294,12 @@ def run_source(command: str) -> dict:
 
 
 def read_json(text: str | bytes):
-    """JSON from a source or an agent. Python also reads and writes NaN, which a browser refuses: that becomes null."""
-    return json.loads(text, parse_constant=lambda name: None)
+    """JSON from a source or an agent. Python also reads NaN and 1e999, and would send on what no browser can read: a
+    number that isn't one, or is absurdly large, becomes null."""
+    def number(said: str):
+        value = float(said)
+        return (int(said) if said.lstrip("-").isdigit() else value) if is_number(value) else None
+    return json.loads(text, parse_float=number, parse_int=number, parse_constant=number)
 
 
 def entries(said: dict, key: str) -> list:
@@ -305,7 +309,7 @@ def entries(said: dict, key: str) -> list:
 
 
 def is_number(value) -> bool:
-    return isinstance(value, (int, float))
+    return isinstance(value, (int, float)) and abs(value) < 1e15       # and not NaN: that is never less
 
 
 def mem_total_gib() -> float | None:
@@ -1350,7 +1354,7 @@ class Hub:
                                 "machines": [], "history": [], "recent": [], "samples": [],
                                 "queue": None, "pr_summary": prs.summary if prs else None}).encode()
         try:
-            saved = json.loads((STATE_DIR / "samples.json").read_text())
+            saved = read_json((STATE_DIR / "samples.json").read_text())
             self.samples = [p for p in saved if is_number(p["t"])][-SAMPLES_KEPT:]     # 0.5.0 let a machine named t replace the time
         except (OSError, ValueError, TypeError, KeyError):
             self.samples = []
@@ -1501,12 +1505,12 @@ class Hub:
             return
         point = {"t": int(now)}
         for m in machines:
-            gpu = [g["busy"] for g in m.get("gpus") or [] if isinstance(g.get("busy"), (int, float))]
+            gpu = [g["busy"] for g in m.get("gpus") or [] if is_number(g.get("busy"))]
             free, total = m.get("memFreeGiB"), m.get("memGiB")
-            mem = round(100 * (1 - free / total), 1) if isinstance(free, (int, float)) and isinstance(total, (int, float)) and total else None
+            mem = round(100 * (1 - free / total), 1) if is_number(free) and is_number(total) and total else None
             values = {"load": m.get("load"), "cpu": m.get("cpu"), "gpu": max(gpu) if gpu else None, "temp": m.get("cpuTemp"),
                       "mem": mem}
-            values = {k: v for k, v in values.items() if isinstance(v, (int, float))}
+            values = {k: v for k, v in values.items() if is_number(v)}
             if values and m["name"] != "t":     # the page reads `t` as the time, so a machine with that name gets no 2-hour lines
                 point[m["name"]] = values
         self.samples = [*self.samples, point][-SAMPLES_KEPT:]
@@ -1542,10 +1546,10 @@ def heat(machine: dict) -> str | None:
     looks mostly idle: a laptop chip can sit at 95°C with two cores busy."""
     parts = []
     temp = machine.get("cpuTemp")
-    if isinstance(temp, (int, float)) and temp >= CPU_HOT_C:
+    if is_number(temp) and temp >= CPU_HOT_C:
         parts.append(f"CPU {temp:.0f}°C")
     for gpu in machine.get("gpus") or []:
-        if isinstance(gpu, dict) and isinstance(gpu.get("temp"), (int, float)) and gpu["temp"] >= GPU_HOT_C:
+        if isinstance(gpu, dict) and is_number(gpu.get("temp")) and gpu["temp"] >= GPU_HOT_C:
             parts.append(f"GPU {gpu['temp']:.0f}°C")
     return ", ".join(parts) or None
 

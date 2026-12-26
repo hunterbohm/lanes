@@ -209,7 +209,15 @@ class Sources(unittest.TestCase):
 
     def test_a_number_that_browsers_refuse_becomes_null(self):
         self.assertEqual(lanes.run_source("""echo '{"busy": NaN, "free": -Infinity}'"""), {"busy": None, "free": None})
-        self.assertEqual(lanes.unpack(b'{"load": NaN}'), {"load": None})
+        said = lanes.unpack(b'{"load": NaN, "cpu": 1e999, "jobs": 1%s, "memGiB": 31.5, "time": 1767225600, "cpuTemp": -3}' % (b"0" * 400))
+        self.assertEqual(said, {"load": None, "cpu": None, "jobs": None, "memGiB": 31.5, "time": 1767225600, "cpuTemp": -3})
+        self.assertIsInstance(said["time"], int)
+
+    def test_a_tiny_total_does_not_make_an_endless_number(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)):
+            hub = lanes.Hub({"machines": []})
+            hub.sample(0, [{"name": "a", "memFreeGiB": 9e14, "memGiB": 1e-300, "load": 1.0}])
+        self.assertEqual(hub.samples, [{"t": 0, "a": {"load": 1.0}}])
 
     def test_source_that_is_not_an_object_fails(self):
         with self.assertRaises(ValueError):
