@@ -941,6 +941,8 @@ class PullRequestsAndMedia(unittest.TestCase):
             answer.headers = {}
         for answer in answers:
             answer.headers = {}
+        for answer in answers:
+            answer.headers = {}
         with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
                 mock.patch.object(lanes.time, "time", return_value=at or time.time()):
             poller.refresh()
@@ -978,6 +980,14 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertEqual(state(self.poll(poller, alice, down(), at=2000)), (2, False, "bob: HTTP 502", 1000))
         self.assertEqual(state(self.poll(poller, down(), OSError(), at=3000)), (2, False, "alice: HTTP 502; bob: OSError", 1000))
         self.assertEqual(state(self.poll(poller, alice, bob, at=4000)), (2, True, None, 4000))
+
+    def test_max_prs_goes_up_to_200(self):
+        for asked, fetched in ((None, 120), (10, 40), (200, 200), (900, 200)):
+            poller = lanes.PullRequestPoller({"owners": ["alice"], "max_prs": asked, "token_command": ""})
+            poller._token, poller._token_at = "tok", time.time()
+            with mock.patch.object(poller, "_query_owner", return_value=[]) as query:
+                poller.refresh()
+            self.assertEqual(query.call_args.args[1], fetched)
 
     def poller_with(self, links, open_media):
         body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)

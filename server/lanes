@@ -1291,7 +1291,7 @@ class PullRequestPoller:
             self.body = json.dumps({"configured": True, "ok": False, "error": err, "updated": 0,
                                     "owners": self.owners, "total": 0, "repos": [], "prs": []}).encode()
             return
-        per_owner = min(120, max(40, self.max_prs))
+        per_owner = max(40, self.max_prs)
         seen: dict[str, dict] = {}
         errors = []
         for owner in self.owners:
