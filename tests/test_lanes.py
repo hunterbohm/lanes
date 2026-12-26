@@ -514,7 +514,7 @@ class PullRequestsAndMedia(unittest.TestCase):
             self.assertEqual(resp.read(), b"<html>not-trusted</html>")
 
 
-@unittest.skipUnless(shutil.which("node"), "needs node")
+@unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "needs node")       # CI must have it
 class JobsAtOnceChart(unittest.TestCase):
     """The page redraws every 5 seconds, so the 6-hour chart must not ask every job about every minute."""
 
