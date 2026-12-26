@@ -207,6 +207,18 @@ class Sources(unittest.TestCase):
     def test_source_prints_an_object(self):
         self.assertEqual(lanes.run_source("echo '{\"note\": \"hi\"}'"), {"note": "hi"})
 
+    def test_a_number_that_browsers_refuse_becomes_null(self):
+        self.assertEqual(lanes.run_source("""echo '{"busy": NaN, "free": -Infinity}'"""), {"busy": None, "free": None})
+        said = lanes.unpack(b'{"load": NaN, "cpu": 1e999, "jobs": 1%s, "memGiB": 31.5, "time": 1767225600, "cpuTemp": -3}' % (b"0" * 400))
+        self.assertEqual(said, {"load": None, "cpu": None, "jobs": None, "memGiB": 31.5, "time": 1767225600, "cpuTemp": -3})
+        self.assertIsInstance(said["time"], int)
+
+    def test_a_tiny_total_does_not_make_an_endless_number(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)):
+            hub = lanes.Hub({"machines": []})
+            hub.sample(0, [{"name": "a", "memFreeGiB": 9e14, "memGiB": 1e-300, "load": 1.0}])
+        self.assertEqual(hub.samples, [{"t": 0, "a": {"load": 1.0}}])
+
     def test_source_that_is_not_an_object_fails(self):
         with self.assertRaises(ValueError):
             lanes.run_source("echo '[1, 2]'")
@@ -273,6 +285,38 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(body["running"], 1)
         self.assertEqual(body["history"][0]["machine"], "a")
 
+    def test_odd_values_from_one_machine_do_not_stop_the_others(self):
+        good = {"jobs": [{"job": "a", "since": 5}], "recent": [{"job": "c", "finished": 7}]}
+        for odd in ({"jobs": [{"since": "2026-12-26"}, {"since": 5}]}, {"jobs": [{"machine": {"a": 1}}]}, {"jobs": [7]}, {"jobs": None},
+                    {"recent": [{"finished": "x"}]}, {"recent": [7]}, {"recent": None},
+                    {"machines": [{"name": ["x"]}]}, {"machines": None}, {"gpus": [7]}, {"gpus": 7}):
+            with self.subTest(odd):
+                body = self.hub({"a": good, "b": odd}, [{"name": "a"}, {"name": "b"}])
+                self.assertEqual([m["ok"] for m in body["machines"][:2]], [True, True])
+                self.assertEqual([j["job"] for j in body["machines"][0]["jobs"]], ["a"])
+                self.assertEqual([r["job"] for r in body["history"]], ["c"])
+
+    def test_one_odd_entry_does_not_drop_the_good_ones(self):
+        body = self.hub({"a": {"jobs": [{"job": "a", "since": "noon"}, 7, {"job": "b", "since": 5}],
+                               "recent": [{"job": "c", "started": "noon", "finished": 7}, 7, {"job": "d", "finished": "noon"}]}}, [{"name": "a"}])
+        self.assertEqual([(j["job"], j["since"]) for j in body["machines"][0]["jobs"]], [("a", None), ("b", 5)])
+        self.assertEqual([(r["job"], r["started"]) for r in body["history"]], [("c", None)])
+
+    def test_the_hubs_own_broken_agent_shows_as_failed(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "STATE_DIR", Path(folder)), \
+                mock.patch.object(lanes, "CONFIG_DIR", Path(folder)), mock.patch.object(lanes, "usage", return_value={"cpu": 5.0}):
+            hub = lanes.Hub({"machines": [{"name": "a"}]})
+            config = Path(folder, "agent.toml")
+            config.write_text("runner_services = false")
+            hub.refresh()
+            self.assertEqual(json.loads(hub.body)["machines"][0]["cpu"], 5.0)
+            config.write_text("runner_services = ")
+            hub.refresh()
+        machine = json.loads(hub.body)["machines"][0]
+        self.assertFalse(machine["ok"])
+        self.assertIn("agent failed: TOMLDecodeError: Invalid value", machine["error"])
+        self.assertNotIn("cpu", machine)
+
     def test_a_source_can_report_for_another_machine(self):
         body = self.hub({"a": {"jobs": [{"repo": "o/r", "job": "j", "state": "starting", "machine": "cloud"}],
                                "machines": [{"name": "cloud", "meter": {"value": 1, "max": 2}}]}},
@@ -282,6 +326,14 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(body["machines"][1]["meter"], {"value": 1, "max": 2})
         self.assertEqual(body["starting"], 1)
         self.assertEqual(body["running"], 0)
+
+    def test_recent_keeps_a_failure_for_30_minutes(self):
+        now = int(time.time())
+        jobs = [{"job": "old", "result": "failure", "finished": now - 1900}, {"job": "early", "result": "success", "finished": now - 1700},
+                {"job": "bad", "result": "failure", "finished": now - 1700},
+                *({"job": f"ok{i}", "result": "success", "finished": now - 60 + i} for i in range(12))]
+        body = self.hub({"a": {"recent": jobs}}, [{"name": "a"}])
+        self.assertEqual([r["job"] for r in body["recent"]], [f"ok{i}" for i in range(11, -1, -1)] + ["bad"])
 
     def test_machines_command_keeps_valid_unique_entries(self):
         hub = lanes.Hub({"machines_command": "x"})
@@ -405,6 +457,16 @@ class OverSSH(unittest.TestCase):
         with mock.patch.object(lanes.subprocess, "run", **run) as ssh:
             return lanes.Hub({"machines": []}).read({"name": "a", "ssh": "a-host"}), ssh.call_args
 
+    def test_a_login_greeting_before_the_answer_is_skipped(self):
+        answer = b'{"jobs": [{"job": "a"}]}\n'
+        for greeting in (b"", b"Welcome {you}\nto a-host 5\n", b"\x1b[0m"):
+            for sent in (answer, lanes.gzip.compress(answer)):
+                with self.subTest(greeting=greeting, sent=sent):
+                    said, _ = self.read(return_value=mock.Mock(stdout=greeting + sent, stderr=b"", returncode=0))
+                    self.assertEqual(said, {"jobs": [{"job": "a"}]})
+        said, _ = self.read(return_value=mock.Mock(stdout=b"Welcome to a-host 5\n", stderr=b"Traceback\nOSError: no disk\n", returncode=1))
+        self.assertEqual(said, {"error": "agent failed: OSError: no disk"})
+
     def test_a_slow_source_has_its_30_seconds(self):
         with mock.patch.object(lanes.subprocess, "Popen") as popen:
             popen.return_value.communicate.return_value = ("{}", None)
@@ -435,6 +497,34 @@ class Server(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(rebound)
         self.assertEqual(caught.exception.code, 403)
+
+    def test_listed_hosts_match_any_port_and_nothing_else_does(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with mock.patch("sys.stdout"):
+            threading.Thread(target=lanes.serve, args=(lambda: b"{}", "127.0.0.1", port, ["Hub.example", "", "192.0.2.7"]), daemon=True).start()
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.1).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+
+        def answer(name):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/status.json", headers={"Host": name})) as said:
+                    return said.status
+            except urllib.error.HTTPError as error:
+                error.close()
+                return error.code
+        for name in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", f"hub.example:{port}", "hub.example", "hub.example:443",
+                     "HUB.example", "192.0.2.7:9000"):
+            self.assertEqual(answer(name), 200, name)
+        for name in ("", f":{port}", "127.0.0.1", "localhost", f"localhost:{port + 1}", f"127.0.0.1:{port + 1}", f"evil.example:{port}", "evil.example",
+                     f"hub.example.evil.example:{port}", "hub.example:443.evil.example", "xhub.example", "hub.example:443:443", "hub.example:x",
+                     "192.0.2.70"):
+            self.assertEqual(answer(name), 403, name)
 
 
     def test_a_large_reply_is_packed_for_clients_that_ask(self):
@@ -497,6 +587,21 @@ class MachineUsage(unittest.TestCase):
     def test_hot_gpu_is_flagged_with_the_cpu(self):
         body, _ = self.hub({"cpuTemp": 91, "gpus": [{"name": "g", "busy": 99.0, "temp": 87.0}]})
         self.assertEqual(body["machines"][0].get("hot"), "CPU 91°C, GPU 87°C")
+
+    def test_a_machine_named_t_does_not_replace_the_time(self):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(lanes, "STATE_DIR", Path(state)), \
+                mock.patch.object(lanes, "SAMPLE_EVERY_S", 0):
+            now = int(time.time())
+            saved = Path(state, "samples.json")
+            saved.write_text(json.dumps([{"t": now - 60, "a": {"cpu": 1.0}}, {"t": {"cpu": 2.0}, "a": {"cpu": 2.0}}]))
+            hub = lanes.Hub({"machines": [{"name": "t"}, {"name": "a"}]})
+            hub.read = lambda m: {"cpu": 3.0}
+            hub.refresh()
+            hub.refresh()
+            samples = json.loads(saved.read_text())
+        self.assertEqual([s["a"]["cpu"] for s in samples], [1.0, 3.0, 3.0])
+        self.assertTrue(all(isinstance(s["t"], int) for s in samples))
+        self.assertEqual(json.loads(hub.body)["machines"][0]["cpu"], 3.0)
 
     def test_below_the_limits_is_not_hot(self):
         body, _ = self.hub({"cpuTemp": 89, "gpus": [{"name": "g", "busy": 1.0, "temp": 84.0}]})

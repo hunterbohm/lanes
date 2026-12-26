@@ -48,6 +48,7 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "lanes"
 PAGE_PLACES = (Path(__file__).resolve().parent / "lanes.html", Path.home() / ".local/share/lanes/lanes.html")
 RECENT_S = 6 * 3600              # finished jobs are kept this long
+FAILED_S = 30 * 60               # the menu bar app shows a red dot this long after a failure
 REFRESH_S = 5
 SLOW_S = 2                       # a pass waits this long for every machine; one that takes longer joins when it answers
 STUCK_S = 60                     # a read still going after this shows as an error, not as the machine's last good reading
@@ -286,10 +287,19 @@ def run_source(command: str) -> dict:
         os.killpg(proc.pid, 9)
         proc.communicate()
         raise
-    extra = json.loads(out)
+    extra = read_json(out)
     if not isinstance(extra, dict):
         raise ValueError("not a JSON object")
     return extra
+
+
+def read_json(text: str | bytes):
+    """JSON from a source or an agent. Python also reads NaN and 1e999, and would send on what no browser can read: a
+    number that isn't one, or is absurdly large, becomes null."""
+    def number(said: str):
+        value = float(said)
+        return (int(said) if said.lstrip("-").isdigit() else value) if is_number(value) else None
+    return json.loads(text, parse_float=number, parse_int=number, parse_constant=number)
 
 
 def entries(said: dict, key: str) -> list:
@@ -299,7 +309,7 @@ def entries(said: dict, key: str) -> list:
 
 
 def is_number(value) -> bool:
-    return isinstance(value, (int, float))
+    return isinstance(value, (int, float)) and abs(value) < 1e15       # and not NaN: that is never less
 
 
 def mem_total_gib() -> float | None:
@@ -1309,13 +1319,19 @@ class PullRequestPoller:
 
 
 def unpack(answer: bytes):
-    """What an agent sent over SSH, packed or not. A few packed KB can hold gigabytes, so it stops at 64 MB."""
-    if answer.startswith(b"\x1f\x8b"):
+    """What an agent sent over SSH, packed or not. A login greeting (an `echo` in .bashrc) can come before it. A few packed
+    KB can hold gigabytes, so it stops at 64 MB."""
+    start = answer.find(b"\x1f\x8b\x08")          # JSON never holds these bytes
+    if start >= 0:
         packed = zlib.decompressobj(wbits=31)
-        answer = packed.decompress(answer, 64 << 20)
+        answer = packed.decompress(answer[start:], 64 << 20)
         if not packed.eof:
             raise ValueError("cut off, or far too long")
-    return json.loads(answer)
+    try:
+        return read_json(answer)
+    except ValueError:
+        last = answer.rstrip().rpartition(b"\n")[2]
+        return read_json(last[last.index(b"{"):])
 
 
 class Hub:
@@ -1338,13 +1354,17 @@ class Hub:
                                 "machines": [], "history": [], "recent": [], "samples": [],
                                 "queue": None, "pr_summary": prs.summary if prs else None}).encode()
         try:
-            self.samples = json.loads((STATE_DIR / "samples.json").read_text())[-SAMPLES_KEPT:]
-        except (OSError, ValueError):
+            saved = read_json((STATE_DIR / "samples.json").read_text())
+            self.samples = [p for p in saved if is_number(p["t"])][-SAMPLES_KEPT:]     # 0.5.0 let a machine named t replace the time
+        except (OSError, ValueError, TypeError, KeyError):
             self.samples = []
 
     def read(self, machine: dict) -> dict:
         if not machine.get("ssh"):
-            return agent()
+            try:
+                return agent()
+            except Exception as error:      # such as a mistake in agent.toml
+                return {"error": f"agent failed: {type(error).__name__}: {error}"[:160]}
         # An agent from before --gzip ignores it and sends plain JSON.
         command = machine.get("command", "~/.local/bin/lanes agent" + ("" if machine["name"] in self.plain else " --gzip"))
         ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
@@ -1448,17 +1468,23 @@ class Hub:
         for m, snap in snaps:
             if "error" in snap:
                 continue
-            for job in snap.get("jobs", []):
-                target = job.get("machine") or m["name"]
-                machine(target)["jobs"].append({**job, "machine": target, "url": web_url(job.get("url"))})
-            history += [{**r, "machine": r.get("machine") or m["name"], "url": web_url(r.get("url"))}
-                        for r in snap.get("recent", []) if isinstance(r.get("finished"), (int, float))]
-            for extra in snap.get("machines", []):
-                if isinstance(extra, dict) and extra.get("name"):
-                    machine(extra["name"]).update({k: v for k, v in extra.items() if k not in ("jobs", "name", "ok")})
+            # An agent can be older or broken, and the merge below sorts: one odd value there would stop every machine.
+            for job in entries(snap, "jobs"):
+                target = str(job.get("machine") or m["name"])
+                since = job.get("since")
+                machine(target)["jobs"].append({**job, "machine": target, "url": web_url(job.get("url")),
+                                                "since": since if is_number(since) else None})
+            history += [{**r, "machine": str(r.get("machine") or m["name"]), "url": web_url(r.get("url")),
+                         "started": r.get("started") if is_number(r.get("started")) else None}
+                        for r in entries(snap, "recent") if is_number(r.get("finished"))]
+            for extra in entries(snap, "machines"):
+                if extra.get("name"):
+                    machine(str(extra["name"])).update({k: v for k, v in extra.items() if k not in ("jobs", "name", "ok")})
         machines += virtuals
         for machine in machines:
-            machine["jobs"].sort(key=lambda j: j.get("since") or 0)
+            if machine.get("gpus"):
+                machine["gpus"] = entries(machine, "gpus")
+            machine["jobs"].sort(key=lambda j: j["since"] or 0)
             hot = heat(machine)
             if hot:
                 machine["hot"] = hot
@@ -1469,7 +1495,7 @@ class Hub:
             "version": VERSION, "updated": int(now),
             "running": sum(1 for j in jobs if j.get("state", "running") == "running"),
             "starting": sum(1 for j in jobs if j.get("state") == "starting"),
-            "machines": machines, "history": history, "recent": history[::-1][:12], "samples": self.samples,
+            "machines": machines, "history": history, "recent": newest(history, now), "samples": self.samples,
             "queue": self.queue_snap,
             "pr_summary": self.prs.summary if self.prs else None,
         }).encode()
@@ -1479,13 +1505,13 @@ class Hub:
             return
         point = {"t": int(now)}
         for m in machines:
-            gpu = [g["busy"] for g in m.get("gpus") or [] if isinstance(g.get("busy"), (int, float))]
+            gpu = [g["busy"] for g in m.get("gpus") or [] if is_number(g.get("busy"))]
             free, total = m.get("memFreeGiB"), m.get("memGiB")
-            mem = round(100 * (1 - free / total), 1) if isinstance(free, (int, float)) and isinstance(total, (int, float)) and total else None
+            mem = round(100 * (1 - free / total), 1) if is_number(free) and is_number(total) and total else None
             values = {"load": m.get("load"), "cpu": m.get("cpu"), "gpu": max(gpu) if gpu else None, "temp": m.get("cpuTemp"),
                       "mem": mem}
-            values = {k: v for k, v in values.items() if isinstance(v, (int, float))}
-            if values:
+            values = {k: v for k, v in values.items() if is_number(v)}
+            if values and m["name"] != "t":     # the page reads `t` as the time, so a machine with that name gets no 2-hour lines
                 point[m["name"]] = values
         self.samples = [*self.samples, point][-SAMPLES_KEPT:]
         try:
@@ -1520,12 +1546,17 @@ def heat(machine: dict) -> str | None:
     looks mostly idle: a laptop chip can sit at 95°C with two cores busy."""
     parts = []
     temp = machine.get("cpuTemp")
-    if isinstance(temp, (int, float)) and temp >= CPU_HOT_C:
+    if is_number(temp) and temp >= CPU_HOT_C:
         parts.append(f"CPU {temp:.0f}°C")
     for gpu in machine.get("gpus") or []:
-        if isinstance(gpu, dict) and isinstance(gpu.get("temp"), (int, float)) and gpu["temp"] >= GPU_HOT_C:
+        if isinstance(gpu, dict) and is_number(gpu.get("temp")) and gpu["temp"] >= GPU_HOT_C:
             parts.append(f"GPU {gpu['temp']:.0f}°C")
     return ", ".join(parts) or None
+
+
+def newest(history: list, now: float) -> list:
+    """`recent`, newest first: the last 12 jobs, and older failures for as long as the menu bar app's red dot stays."""
+    return [r for i, r in enumerate(reversed(history)) if i < 12 or r.get("result") == "failure" and now - r["finished"] < FAILED_S]
 
 
 def page() -> bytes:
@@ -1543,8 +1574,11 @@ def zipped(body: bytes) -> bytes:
 
 def serve(source, host: str, port: int, names: list | None = None, prs_source=None, media_handler=None) -> None:
     # Answer only requests addressed to this server by a name it expects. A web page that points its own domain at
-    # 127.0.0.1 (DNS rebinding) sends its domain as Host, and gets nothing.
-    allowed = {f"{name}:{port}" for name in ["127.0.0.1", "localhost", "[::1]", host, *(names or [])]}
+    # 127.0.0.1 (DNS rebinding) sends its domain as Host, and gets nothing. The server's own addresses need its port:
+    # every direct request has it, and another port means something forwards here that nobody set up in hub.toml. A name
+    # in `hosts` counts with any port or none: an HTTPS proxy or a tunnel has a port of its own.
+    own = {f"{name}:{port}" for name in ["127.0.0.1", "localhost", "[::1]", host]}
+    listed = {str(name).lower() for name in names or [] if name}
     empty_prs = json.dumps({"configured": False, "ok": True, "error": None, "updated": 0, "owners": [], "total": 0,
                             "repos": [], "prs": []}).encode()
 
@@ -1611,7 +1645,8 @@ def serve(source, host: str, port: int, names: list | None = None, prs_source=No
             self.do_GET(head=True)
 
         def do_GET(self, head: bool = False) -> None:
-            if self.headers.get("Host", "") not in allowed:
+            asked = self.headers.get("Host", "")
+            if asked not in own and re.sub(r":\d+$", "", asked).lower() not in listed:
                 self.reply(403, b"unexpected Host header; add the name you use to `hosts` in hub.toml", "text/plain", head)
                 return
             parsed = urllib.parse.urlsplit(self.path)
@@ -1797,7 +1832,7 @@ def demo() -> None:
         }
         pr_summary = {"open": 3, "repos": 3, "with_proof": 1, "failing": 1, "merge_ready": 1, "updated": int(now), "error": None}
         return json.dumps({"version": VERSION, "updated": int(now), "running": sum(len(m["jobs"]) for m in ms), "starting": 0,
-                           "machines": ms, "history": done, "recent": done[::-1][:12], "samples": samples,
+                           "machines": ms, "history": done, "recent": newest(done, now), "samples": samples,
                            "queue": queue, "pr_summary": pr_summary}).encode()
 
     def demo_media(query: dict, range_header: str | None, head: bool):
