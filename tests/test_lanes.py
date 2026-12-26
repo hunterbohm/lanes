@@ -391,9 +391,8 @@ class AgentOverSsh(LanesTest):
     def test_the_agent_packs_only_when_asked(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "XDG_STATE_HOME": tmp, "XDG_CONFIG_HOME": tmp}
-            both = [subprocess.Popen([sys.executable, str(ROOT / "server" / "lanes"), "agent", *more], stdout=subprocess.PIPE, env=env)
-                    for more in ([], ["--gzip"])]
-            plain, packed = (agent.communicate(timeout=30)[0] for agent in both)
+            plain, packed = (subprocess.run([sys.executable, str(ROOT / "server" / "lanes"), "agent", *more], capture_output=True,
+                                            env=env, timeout=30).stdout for more in ([], ["--gzip"]))      # the second reads what the first saved
         self.assertEqual(json.loads(plain)["version"], lanes.VERSION)
         self.assertEqual(json.loads(gzip.decompress(packed)).keys(), json.loads(plain).keys())
 
