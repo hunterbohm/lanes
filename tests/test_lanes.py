@@ -1,4 +1,5 @@
 """Tests for server/lanes. Run: python -m unittest discover -s tests"""
+import gzip
 import importlib.machinery
 import importlib.util
 import json
@@ -313,6 +314,31 @@ class Server(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(rebound)
         self.assertEqual(caught.exception.code, 403)
+
+
+    def test_a_large_reply_is_packed_for_clients_that_ask(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        body = json.dumps({"history": [{"repo": "acme/api", "job": "test", "finished": i} for i in range(500)]}).encode()
+        threading.Thread(target=lanes.serve, args=(lambda: body, "127.0.0.1", port), daemon=True).start()
+        with mock.patch("sys.stdout"):
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.1).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        url = f"http://127.0.0.1:{port}/status.json"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept-Encoding": "gzip, deflate, br"})) as reply:
+            sent = reply.read()
+            self.assertEqual(reply.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(int(reply.headers["Content-Length"]), len(sent))
+        self.assertEqual(gzip.decompress(sent), body)
+        self.assertLess(len(sent), len(body) / 5)
+        with urllib.request.urlopen(url) as reply:          # curl, or anything else that did not ask
+            self.assertIsNone(reply.headers.get("Content-Encoding"))
+            self.assertEqual(reply.read(), body)
 
 
 class MachineUsage(unittest.TestCase):
