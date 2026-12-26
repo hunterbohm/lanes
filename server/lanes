@@ -59,8 +59,7 @@ STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
 PROBES_AT_ONCE = 16
 PROBE_AGAIN_S = 600             # an attachment GitHub doesn't find (deleted, or not ours to read) is asked about again after this
-MEDIA_READ = 40                 # different images and videos read per pull request, and how many of them are shown
-MEDIA_SHOWN = 12
+MEDIA_ASKED = 40                # attachments of one pull request that GitHub is asked about
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
 MEDIA_CHUNK_BYTES = 65536
 SAMPLE_EVERY_S = 30              # CPU, GPU and heat samples for the sparklines, kept 2 hours
@@ -939,6 +938,7 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
     """Extract allowlisted proof videos and images from a PR body and its comments."""
     found: dict[str, dict] = {}
     order: list[str] = []
+    asked: set[str] = set()
 
     def add(raw_url: str, hint_kind: str | None, label: str, source: str) -> None:
         cleaned_url = html.unescape(raw_url.strip().rstrip(".,;"))
@@ -949,10 +949,11 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
         is_attachment = bool(USER_ATTACHMENT_RE.match(urllib.parse.urlsplit(norm).path))
         if not ext and not is_attachment:
             return
-        if norm not in found and len(found) == MEDIA_READ:
-            return
         kind = ext or hint_kind
         if kind is None and is_attachment:
+            if norm not in asked and len(asked) == MEDIA_ASKED:
+                return
+            asked.add(norm)
             kind = probe_kind(norm) if probe_kind else None
             if kind is None and norm in found:      # GitHub didn't say: keep what the description says, such as ![an image]
                 kind = found[norm]["kind"]
@@ -1000,7 +1001,7 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
     items = [found[u] for u in order]
     # Videos first so the primary proof player leads the card.
     items.sort(key=lambda item: (0 if item["kind"] == "video" else 1))
-    return items[:MEDIA_SHOWN]
+    return items[:12]
 
 
 def summarize_ci_checks(rollup: dict | None) -> dict:

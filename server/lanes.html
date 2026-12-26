@@ -898,8 +898,11 @@
     result: (r) => (r === 'success' ? icon('check', 'lead ok') : r === 'failure' ? icon('x', 'lead no') : icon('dash', 'lead na')),
   };
 
+  // One job among those of a list: many jobs link to the same page of their repository.
+  const jobKey = (list, j) => [list, j.machine, j.label, j.repo, j.job, j.since || j.started, j.url].join('|');
+
   function jobLine(lead, j, where, when, tail = []) {
-    return el(safe(j.url) ? 'a' : 'div', { class: 'jl', href: safe(j.url), target: '_blank', rel: 'noopener noreferrer' },
+    return el(safe(j.url) ? 'a' : 'div', { class: 'jl', 'data-k': jobKey('job', j), href: safe(j.url), target: '_blank', rel: 'noopener noreferrer' },
       lead,
       el('div', { class: 'what' }, el('b', { text: short(j.repo) }), el('span', { text: ` ${j.job}` }), ...(j.release ? [' ', el('span', { class: 'rel', text: 'Release' })] : [])),
       el('div', { class: 'spot', text: where || '' }),
@@ -935,7 +938,7 @@
 
   // Waiting in line: how long, and the queue's own words for why. `full` lets a long reason run onto more lines.
   function waitRows(queued, full) {
-    return queued.map((j) => jobLine(mark.waiting(), { repo: j.repo, job: j.job_name || 'job', url: j.url, release: j.is_release },
+    return queued.map((j) => jobLine(mark.waiting(), { repo: j.repo, job: j.job_name || 'job', url: j.url, since: j.queued_at, release: j.is_release },
       j.attempt > 1 ? `attempt ${j.attempt}` : '', j.waited_s != null ? waitFmt(j.waited_s) : '',
       [el('div', { class: `sub${full ? ' full' : ''}`, text: j.wait_reason || 'The queue has not said why yet.', title: j.wait_reason || null })]));
   }
@@ -1002,7 +1005,7 @@
     if (times.length) tally.append(el('span', { style: { marginLeft: 'auto' } }, 'median ', el('b', { text: dur(median(times)) })));
     const tiles = el('div', { class: 'tiles', role: 'list', 'aria-label': 'Finished jobs, oldest first' });
     for (const j of done) {
-      const tile = el(safe(j.url) ? 'a' : 'span', { href: safe(j.url), target: '_blank', rel: 'noopener', role: 'listitem',
+      const tile = el(safe(j.url) ? 'a' : 'span', { 'data-k': jobKey('tile', j), href: safe(j.url), target: '_blank', rel: 'noopener', role: 'listitem',
         style: { background: resultColor[j.result] || 'var(--gone)', opacity: j.result === 'success' ? 0.55 : 1 },
         'aria-label': `${short(j.repo)} ${j.job} ${j.result}` });
       tiles.append(hoverable(tile, () => tipFor({ ...j, s: j.started, e: j.finished }, 0)));
@@ -1184,10 +1187,10 @@
     };
     const free = m.memFreeGiB, total = m.memGiB;
     const memNow = free != null && total ? (100 * (total - free)) / total : null;
-    const gpus = (m.gpus || []).map((g) => g.busy).filter((busy) => busy != null);
+    const busy = (m.gpus || []).map((g) => g.busy).filter((share) => share != null);
     const multi = el('div', { class: 'multi' }, ...[
       chart('CPU', 'cpu', m.cpu, pct),
-      gpus.length ? chart('GPU', 'gpu', Math.max(...gpus), pct) : null,
+      m.gpus && m.gpus.length ? chart('GPU', 'gpu', busy.length ? Math.max(...busy) : null, pct) : null,
       chart('Memory', 'mem', memNow, pct),
       chart('Heat', 'temp', m.cpuTemp, deg, { lo: 30, hi: 100, marks: [{ v: HOT_C, color: 'var(--bad)' }],
         stroke: m.cpuTemp >= HOT_C ? 'var(--bad)' : c }),
@@ -1307,15 +1310,15 @@
     : el('div', { class: 'problem', text: 'Loading…' }));
 
   // Rebuilding part of the page drops keyboard focus. Put it back on the same control: the node itself when it
-  // survived, else the new node carrying the same data-k.
+  // survived, else the new node carrying the same data-k or, without one, the same link.
   function keepFocus(root, rebuild) {
     const was = root.contains(document.activeElement) ? document.activeElement : null;
     const keyOf = (n) => n.dataset.k || n.getAttribute('href');
     const key = was && was.dataset ? keyOf(was) : null;
     rebuild();
     if (!was || document.activeElement === was) return;
-    const next = was.isConnected ? was : key ? [...root.querySelectorAll('[data-k], a[href]')].find((n) => keyOf(n) === key) : null;
-    if (next) next.focus({ preventScroll: true });
+    const same = was.isConnected ? [was] : key ? [...root.querySelectorAll('[data-k], a[href]')].filter((n) => keyOf(n) === key) : [];
+    if (same.length === 1) same[0].focus({ preventScroll: true });       // of two alike, the wrong one could take it
   }
 
   const TABS = [['prs', 'Pull Requests'], ['ci', 'Live CI & Queue'], ['flow', 'How CI Works']];

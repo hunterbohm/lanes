@@ -1044,14 +1044,20 @@ class PullRequestsAndMedia(unittest.TestCase):
         for body in (f"![Before &amp; after]({link})", f'<img alt="Before &amp; after" src="{link}">'):
             self.assertEqual(lanes.extract_pr_media(body, [], ["alice"])[0]["label"], "Before & after")
 
-    def test_only_so_many_attachments_of_a_pr_are_looked_up(self):
+    def test_github_is_asked_about_the_first_attachments_of_a_pr(self):
         asked = []
-        poller = self.poller_with([], lambda url, **more: (asked.append(url), (502, {}, None))[1])
-        comments = {"nodes": [{"body": " ".join(f"https://github.com/user-attachments/assets/{i}-{n}-abcdef" for n in range(500))} for i in range(3)]}
-        poller._query_owner = lambda *a: [self.pr(1, comments=comments), self.pr(2, comments=comments)]
+
+        def open_media(url, **more):
+            asked.append(url)
+            return 206, {"Content-Type": "video/mp4" if "clip" in url else "image/png"}, None
+        attachment = "https://github.com/user-attachments/assets/{}-abcdef".format
+        body = "\n".join([attachment("clip-0"), *(f"![Shot {n}]({attachment(f'shot-{n}')})" for n in range(60)), attachment("clip-1")])
+        poller = self.poller_with([], open_media)
+        poller._query_owner = lambda *a: [self.pr(1, body), self.pr(2, body.replace("-abcdef", "-ghijkl"))]
         poller.refresh()
-        self.assertEqual([len(pr["media"]) for pr in json.loads(poller.body)["prs"]], [12, 12])
-        self.assertEqual((len(asked), len(set(asked))), (40, 40))
+        self.assertEqual((len(asked), len(set(asked))), (80, 80))
+        for pr in json.loads(poller.body)["prs"]:
+            self.assertEqual([(m["kind"], m["label"]) for m in pr["media"]], [("video", "Proof video"), *(("image", f"Shot {n}") for n in range(11))])
 
     def test_max_prs_goes_up_to_200(self):
         for asked, fetched in ((None, 120), (10, 40), (200, 200), (900, 200)):
