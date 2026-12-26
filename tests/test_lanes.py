@@ -1,5 +1,7 @@
 """Tests for server/lanes. Run: python -m unittest discover -s tests"""
+import gzip
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -7,6 +9,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -294,6 +297,44 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(hub.machines, [{"name": "old"}])
 
 
+class AgentOverSsh(unittest.TestCase):
+    def read(self, stdout, stderr=b"", machine=None):
+        with mock.patch.object(lanes.subprocess, "run", return_value=mock.Mock(stdout=stdout, stderr=stderr)) as ran:
+            snap = lanes.Hub({"machines": []}).read({"name": "m", "ssh": "m", **(machine or {})})
+        return snap, ran.call_args[0][0][-1]
+
+    def test_the_hub_asks_for_a_packed_answer_and_reads_either_kind(self):
+        said = json.dumps({"load": 1.5, "note": "café"}).encode()
+        self.assertEqual(self.read(gzip.compress(said)), ({"load": 1.5, "note": "café"}, "~/.local/bin/lanes agent --gzip"))
+        self.assertEqual(self.read(said)[0], {"load": 1.5, "note": "café"})            # an older agent
+        self.assertEqual(self.read(said, machine={"command": "my-agent"})[1], "my-agent")
+        huge = gzip.compress(b'{"note": "' + b" " * (70 << 20) + b'"}', 1)
+        for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense", huge):
+            self.assertEqual(self.read(broken, b"bash: lanes: not found\n")[0], {"error": "agent failed: bash: lanes: not found"})
+
+    def test_a_machine_that_cannot_send_a_packed_answer_is_asked_for_plain_json(self):
+        def ssh(args, **kwargs):
+            asked.append(args[-1].endswith("--gzip"))
+            if off:
+                return mock.Mock(stdout=b"", stderr=b"timed out", returncode=255)
+            packed = gzip.compress(b'{"load": 1.5}').replace(b"\x00", b"^@")          # what a forced terminal does to it
+            return mock.Mock(stdout=packed if asked[-1] else b'{"load": 1.5}\r\n', stderr=b"", returncode=0)
+        asked, off, hub = [], True, lanes.Hub({"machines": []})
+        with mock.patch.object(lanes.subprocess, "run", side_effect=ssh):
+            for off in (True, True, False, False, True, False):
+                snap = hub.read({"name": "m", "ssh": "m"})
+        self.assertEqual(asked, [True, True, True, False, False, False])
+        self.assertEqual(snap, {"load": 1.5})
+
+    def test_the_agent_packs_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "XDG_STATE_HOME": tmp, "XDG_CONFIG_HOME": tmp}
+            plain, packed = (subprocess.run([sys.executable, str(ROOT / "server" / "lanes"), "agent", *more], capture_output=True,
+                                            env=env, timeout=30).stdout for more in ([], ["--gzip"]))
+        self.assertEqual(json.loads(plain)["version"], lanes.VERSION)
+        self.assertEqual(json.loads(gzip.decompress(packed)).keys(), json.loads(plain).keys())
+
+
 class Server(unittest.TestCase):
     def test_host_header_must_be_expected(self):
         with socket.socket() as probe:
@@ -313,6 +354,34 @@ class Server(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(rebound)
         self.assertEqual(caught.exception.code, 403)
+
+
+    def test_a_large_reply_is_packed_for_clients_that_ask(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        body = json.dumps({"history": [{"repo": "acme/api", "job": "test", "finished": i} for i in range(500)]}).encode()
+        threading.Thread(target=lanes.serve, args=(lambda: body, "127.0.0.1", port), daemon=True).start()
+        with mock.patch("sys.stdout"):
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.1).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+        url = f"http://127.0.0.1:{port}/status.json"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept-Encoding": "gzip, deflate, br"})) as reply:
+            sent = reply.read()
+            self.assertEqual(reply.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(int(reply.headers["Content-Length"]), len(sent))
+        self.assertEqual(gzip.decompress(sent), body)
+        self.assertLess(len(sent), len(body) / 5)
+        began = time.monotonic()                            # curl, a client that refuses gzip, and a hostile header
+        for headers in ({}, {"Accept-Encoding": "gzip;q=0, identity"}, {"Accept-Encoding": "a" + " " * 60000 + "a"}):
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as reply:
+                self.assertIsNone(reply.headers.get("Content-Encoding"))
+                self.assertEqual(reply.read(), body)
+        self.assertLess(time.monotonic() - began, 2)
 
 
 class MachineUsage(unittest.TestCase):
@@ -613,6 +682,22 @@ class PullRequestsAndMedia(unittest.TestCase):
             nodes = poller._query_owner("alice", 15, "tok")
         self.assertEqual(len(nodes), 15)
         self.assertEqual(calls, [("alice", 10, None), ("alice", 5, "cursor-1")])
+
+    def test_github_answers_travel_packed(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        node = {"number": 1, "body": "é" * 50, "repository": {"nameWithOwner": "alice/a"}}
+        said = json.dumps({"data": {"search": {"nodes": [node], "pageInfo": {"hasNextPage": True, "endCursor": "c"}}}}).encode()
+        for packed in (True, False):
+            asked = []
+
+            def github(req, timeout=20):
+                asked.append(req.get_header("Accept-encoding"))
+                reply = io.BytesIO(gzip.compress(said) if packed else said)
+                reply.headers = {"Content-Encoding": "gzip"} if packed else {}
+                return reply
+            with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=github):
+                self.assertEqual(poller._query_owner_page("alice", 10, "tok"), ([node], "c"))
+            self.assertEqual(asked, ["gzip"])
 
     def test_exclude_repos_filters_matching_patterns(self):
         PullRequestPoller = self.need("PullRequestPoller")
