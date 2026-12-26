@@ -961,18 +961,6 @@ class PullRequestsAndMedia(unittest.TestCase):
         answers = [io.BytesIO(json.dumps(s).encode()) if isinstance(s, dict) else s for s in said]
         for answer in answers:
             answer.headers = {}
-        for answer in answers:
-            answer.headers = {}
-        for answer in answers:
-            answer.headers = {}
-        for answer in answers:
-            answer.headers = {}
-        for answer in answers:
-            answer.headers = {}
-        for answer in answers:
-            answer.headers = {}
-        for answer in answers:
-            answer.headers = {}
         with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
                 mock.patch.object(lanes.time, "time", return_value=at or time.time()):
             poller.refresh()
