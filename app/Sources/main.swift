@@ -174,6 +174,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
                 .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold), .foregroundColor: NSColor.controlAccentColor]))
         }
         button.attributedTitle = title
+        if updating {
+            button.toolTip = "Updating Lanes…"
+            return
+        }
         let perMachine = zip(machines.map(\.name), counts).map { "\($0) \($1)" }.joined(separator: ", ")
         let heat = hot.map { "\n\($0.name) is running hot: \($0.hot!)" }.joined()
         button.toolTip = !reachable ? "Lanes: can't reach \(server.absoluteString)"
@@ -293,8 +297,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn, URL(string: field.stringValue)?.scheme?.hasPrefix("http") == true else { return }
-        UserDefaults.standard.set(field.stringValue, forKey: "server")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let typed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = typed.contains("://") ? typed : "http://" + typed
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty, url.user == nil else { return }
+        UserDefaults.standard.set(text, forKey: "server")
         refresh()
     }
 
@@ -307,7 +315,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         guard manual || Date().timeIntervalSince1970 - last >= Updater.checkInterval else { return }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "updateCheckedAt")
         Task { @MainActor in
-            self.available = await Updater.check(channel)
+            do {
+                self.available = try await Updater.check(channel)
+            } catch {       // offline, or GitHub refused: an update found earlier stays
+                let reason = (error as? UpdateError)?.description ?? error.localizedDescription
+                if manual { self.say("Couldn't update Lanes", "\(reason)\n\nThe installed copy was not changed.") }
+                return
+            }
             self.draw()
             self.stageIfNeeded()
             if manual { self.available == nil ? self.say("Lanes \(channel.current.text) is up to date.") : self.installUpdate() }
@@ -326,7 +340,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         updating = true
-        item.button?.toolTip = "Updating Lanes…"
+        draw()
         Task { @MainActor in
             defer { self.updating = false }
             var folder = FileManager.default.temporaryDirectory.appendingPathComponent("lanes-update-\(UUID().uuidString)")
