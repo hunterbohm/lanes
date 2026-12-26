@@ -393,6 +393,14 @@ class AgentOverSsh(unittest.TestCase):
         self.assertEqual(asked, [True, True, True, False, False, False])
         self.assertEqual(snap, {"load": 1.5})
 
+    def test_a_dead_connection_is_noticed_and_your_own_limits_win(self):
+        with mock.patch.object(lanes.subprocess, "run", return_value=mock.Mock(stdout=b"{}", stderr=b"")) as ran:
+            lanes.Hub({"machines": []}).read({"name": "m", "ssh": "m", "ssh_options": "-o ServerAliveInterval=60 -p 2222"})
+        args = ran.call_args[0][0]
+        options = args[:args.index("--")]
+        self.assertEqual([o for o in options if o.startswith("ServerAlive")],          # ssh keeps the first of each
+                         ["ServerAliveInterval=60", "ServerAliveInterval=5", "ServerAliveCountMax=3"])
+
     def test_the_agent_packs_only_when_asked(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "XDG_STATE_HOME": tmp, "XDG_CONFIG_HOME": tmp}

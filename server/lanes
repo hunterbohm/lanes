@@ -1506,7 +1506,9 @@ class Hub:
         command = machine.get("command", "~/.local/bin/lanes agent" + ("" if machine["name"] in self.plain else " --gzip"))
         ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
                "-o", "ControlPath=~/.ssh/lanes-%C", "-o", "ControlPersist=300", *shlex.split(machine.get("ssh_options", "")),
-               "--", machine["ssh"], command]
+               # A machine that slept or got a new address leaves the shared connection dead, and nothing says so: without
+               # these, every read waits on it for minutes while a new connection would work.
+               "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "--", machine["ssh"], command]
         try:
             out = subprocess.run(ssh, capture_output=True, timeout=ANSWER_S)
         except subprocess.TimeoutExpired:
@@ -1548,7 +1550,7 @@ class Hub:
             self.machines = machines
 
     def refresh(self) -> None:
-        """Ask every machine and publish what they say. A machine that is off or asleep takes 5 to 40 seconds to fail:
+        """Ask every machine and publish what they say. A machine that is off or asleep takes 5 to 20 seconds to fail:
         the others don't wait for it. Until it answers it keeps its last reading and isn't asked again."""
         now = self.asked_at = time.time()
         self.list_machines(now)
