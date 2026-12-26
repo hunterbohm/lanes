@@ -51,6 +51,8 @@ RECENT_S = 6 * 3600              # finished jobs are kept this long
 REFRESH_S = 5
 SLOW_S = 2                       # a pass waits this long for every machine; one that takes longer joins when it answers
 STUCK_S = 60                     # a read still going after this shows as an error, not as the machine's last good reading
+SOURCE_S = 30                    # a source gets this long
+ANSWER_S = SOURCE_S + 10         # and a machine this long to answer over SSH: a slow source, then the rest of the agent
 LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
@@ -279,7 +281,7 @@ def run_source(command: str) -> dict:
     proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        out, _ = proc.communicate(timeout=30)
+        out, _ = proc.communicate(timeout=SOURCE_S)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, 9)
         proc.communicate()
@@ -1349,9 +1351,9 @@ class Hub:
                "-o", "ControlPath=~/.ssh/lanes-%C", "-o", "ControlPersist=300", *shlex.split(machine.get("ssh_options", "")),
                "--", machine["ssh"], command]
         try:
-            out = subprocess.run(ssh, capture_output=True, timeout=25)
+            out = subprocess.run(ssh, capture_output=True, timeout=ANSWER_S)
         except subprocess.TimeoutExpired:
-            return {"error": "no answer in 25 seconds"}
+            return {"error": f"no answer in {ANSWER_S} seconds"}
         except OSError as error:
             return {"error": f"can't run ssh: {error.strerror}"}
         try:

@@ -399,6 +399,21 @@ class SlowMachine(unittest.TestCase):
         self.wake.clear()
         self.hub.machines = both
         self.assertEqual(self.pass_once()["asleep"]["error"], "not checked yet")
+class OverSSH(unittest.TestCase):
+    def read(self, **run):
+        """What the hub makes of a remote machine when ssh does this, and how ssh was run."""
+        with mock.patch.object(lanes.subprocess, "run", **run) as ssh:
+            return lanes.Hub({"machines": []}).read({"name": "a", "ssh": "a-host"}), ssh.call_args
+
+    def test_a_slow_source_has_its_30_seconds(self):
+        with mock.patch.object(lanes.subprocess, "Popen") as popen:
+            popen.return_value.communicate.return_value = ("{}", None)
+            lanes.run_source("x")
+        source_s = popen.return_value.communicate.call_args.kwargs["timeout"]
+        said, ssh = self.read(side_effect=lanes.subprocess.TimeoutExpired("ssh", 1))
+        self.assertEqual(source_s, 30)
+        self.assertGreaterEqual(ssh.kwargs["timeout"], source_s + 5)
+        self.assertEqual(said, {"error": f"no answer in {ssh.kwargs['timeout']} seconds"})
 
 
 class Server(unittest.TestCase):
