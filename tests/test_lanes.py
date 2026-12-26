@@ -101,15 +101,17 @@ class SystemdJournal(LanesTest):
     def setUp(self):
         self.state_folder()
         self.enterContext(mock.patch.object(lanes, "run", self.run_command))
+        self.enterContext(mock.patch.object(sys, "platform", "linux"))
         self.journal = []            # (unit, message) in the order they were logged
         self.units = [f"actions.runner.o-r.{n}.service" for n in "ab"]
         self.calls = []
+        self.processes = ""
         self.busy = False
 
     def run_command(self, args, timeout=20, failed=""):
         self.calls.append(args)
         if args[0] == "ps":
-            return ""
+            return self.processes
         if args[:2] == ["systemctl", "list-units"]:
             return "".join(f"{unit} loaded active running x\n" for unit in self.units)
         if args[:2] == ["systemctl", "show"]:
@@ -150,6 +152,20 @@ class SystemdJournal(LanesTest):
         self.say(0, 50, "Job lint completed with result: Succeeded")
         self.assertEqual(self.read(10), ([(a, "build", "success", 100), (a, "lint", "success", 50), (b, "test", "failure", 200)], 0))
         self.assertEqual(sum(call[:2] == ["systemctl", "show"] for call in self.calls), 1)
+
+    def test_processes_are_listed_only_when_a_log_says_a_job_runs(self):
+        def running(later):
+            self.calls.clear()
+            with mock.patch.object(lanes.time, "time", return_value=self.NOW + later):
+                jobs, _ = lanes.runner_services(self.NOW + later)
+            return [(j["label"], j["job"]) for j in jobs], sum(call[0] == "ps" for call in self.calls)
+        self.say(0, 600, "Running job: build")
+        self.say(0, 500, "Job build completed with result: Succeeded")
+        self.assertEqual(running(0), ([], 0))
+        self.say(0, 400, "Running job: test")
+        self.say(1, 300, "Running job: lint")                      # and then its runner crashed
+        self.processes = f"bash\n/srv/{self.units[0]}/bin/Runner.Worker spawnclient\n"
+        self.assertEqual(running(5), ([("o-r.a", "test")], 1))
 
     def test_it_starts_over_for_a_new_runner_and_every_hour(self):
         self.read()
@@ -573,7 +589,8 @@ class MachineUsage(LanesTest):
         self.assertEqual(samples[-1]["m"], {"mem": 25.0})
 
     def test_program_with_empty_cmdline_uses_its_short_name(self):
-        self.state_folder()
+        comm = self.state_folder() / "comm"
+        comm.write_bytes(b"gvisor_\xffsentry\n")         # a name can hold any bytes
         hz = os.sysconf("SC_CLK_TCK")
         first = (0, 0, 100.0, {"20": [0, 10]})
         later = (500, 1000, 101.0, {"20": [hz, 10]})
@@ -582,13 +599,13 @@ class MachineUsage(LanesTest):
             if "cmdline" in str(a[0]):
                 return mock.Mock(read_bytes=lambda: b"")
             if str(a[0]).endswith("/comm"):
-                return mock.Mock(read_text=lambda: "gvisor_sentry\n")
+                return comm
             return Path(*a)
         with mock.patch.object(lanes, "linux_ticks", side_effect=[first, later]), \
                 mock.patch.object(lanes.time, "sleep"), \
                 mock.patch.object(lanes, "Path", side_effect=fake):
             _, top = lanes.usage_linux()
-        self.assertEqual(top[0]["name"], "gvisor_sentry")
+        self.assertEqual(top[0]["name"], "gvisor_\ufffdsentry")
 
     def test_cpu_share_since_the_last_reading(self):
         state = self.state_folder()
@@ -950,6 +967,19 @@ class PullRequestsAndMedia(LanesTest):
             with self.subTest(odd):
                 body = self.poll(poller, self.answer(self.pr(1), self.pr(2, **odd), self.pr(3)))
                 self.assertEqual(([pr["number"] for pr in body["prs"]], body["error"]), ([3, 1], "alice/app#2: AttributeError"))
+
+    def test_github_is_asked_rarely_until_a_page_asks_for_the_list(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller.refresh_s, polls = 0.01, threading.Semaphore(0)
+        poller.refresh = polls.release
+        with mock.patch.object(lanes, "PR_QUIET_S", 60):
+            threading.Thread(target=poller.loop, daemon=True).start()
+            self.assertTrue(polls.acquire(timeout=5))
+            self.assertFalse(polls.acquire(timeout=0.1), "it asked again with nobody looking")
+            self.assertEqual(poller.listed(), poller.body)
+            for _ in range(3):
+                self.assertTrue(polls.acquire(timeout=5), "a page shows the list, and it still waited")
+            poller.refresh = mock.Mock(side_effect=SystemExit)      # ends the thread
 
     def test_bots_are_the_authors_github_calls_bots(self):
         self.assertIn("author { __typename login }", lanes.PR_GRAPHQL_QUERY)

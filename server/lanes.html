@@ -1793,6 +1793,7 @@
   }
 
   async function refreshPrs(manual) {
+    if (document.hidden) return;       // a tab behind others can wait: every request has the hub ask GitHub more often
     let data;
     ui.refresh.classList.add('busy');
     try {
@@ -1808,6 +1809,8 @@
     } finally {
       ui.refresh.classList.remove('busy');
     }
+    // With no page open the hub asks GitHub rarely. This request made it ask again: look once more when it has.
+    if (manual !== 'again' && data.updated && Date.now() / 1000 - data.updated > 120) setTimeout(refreshPrs, 8000, 'again');
     if (prs && JSON.stringify([data.configured, data.error, data.prs, !data.updated]) === prsSig) {      // nothing new: only the clock moved
       prs.updated = data.updated;
       pendingPrs = null;
@@ -2263,6 +2266,7 @@
     addEventListener('hashchange', () => { const t = hashTab(); if (t && t !== tab) { tabChosen = true; showTab(t); render(); } });
     refreshPrs();
     setInterval(refreshPrs, 30000);
+    addEventListener('visibilitychange', () => refreshPrs());
     setInterval(tickTimes, 15000);
   }
   refresh();
