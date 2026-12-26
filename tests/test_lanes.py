@@ -207,6 +207,10 @@ class Sources(unittest.TestCase):
     def test_source_prints_an_object(self):
         self.assertEqual(lanes.run_source("echo '{\"note\": \"hi\"}'"), {"note": "hi"})
 
+    def test_a_number_that_browsers_refuse_becomes_null(self):
+        self.assertEqual(lanes.run_source("""echo '{"busy": NaN, "free": -Infinity}'"""), {"busy": None, "free": None})
+        self.assertEqual(lanes.unpack(b'{"load": NaN}'), {"load": None})
+
     def test_source_that_is_not_an_object_fails(self):
         with self.assertRaises(ValueError):
             lanes.run_source("echo '[1, 2]'")

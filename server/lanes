@@ -287,10 +287,15 @@ def run_source(command: str) -> dict:
         os.killpg(proc.pid, 9)
         proc.communicate()
         raise
-    extra = json.loads(out)
+    extra = read_json(out)
     if not isinstance(extra, dict):
         raise ValueError("not a JSON object")
     return extra
+
+
+def read_json(text: str | bytes):
+    """JSON from a source or an agent. Python also reads and writes NaN, which a browser refuses: that becomes null."""
+    return json.loads(text, parse_constant=lambda name: None)
 
 
 def entries(said: dict, key: str) -> list:
@@ -1319,10 +1324,10 @@ def unpack(answer: bytes):
         if not packed.eof:
             raise ValueError("cut off, or far too long")
     try:
-        return json.loads(answer)
+        return read_json(answer)
     except ValueError:
         last = answer.rstrip().rpartition(b"\n")[2]
-        return json.loads(last[last.index(b"{"):])
+        return read_json(last[last.index(b"{"):])
 
 
 class Hub:
