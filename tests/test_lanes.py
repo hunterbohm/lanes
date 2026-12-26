@@ -201,6 +201,37 @@ class Sources(unittest.TestCase):
         with self.assertRaises(ValueError):
             lanes.run_source("echo not json")
 
+    def agent(self, *said):
+        """What the agent prints when its sources print these objects."""
+        config = {"runner_services": False, "sources": [f"echo '{json.dumps(s)}'" for s in said]}
+        with mock.patch.object(lanes, "read_toml", return_value=config), \
+                mock.patch.object(lanes, "usage", return_value={}):
+            return lanes.agent()
+
+    def test_a_bad_list_only_adds_a_warning(self):
+        good = {"jobs": [{"job": "a"}], "note": "hi"}
+        for key in ("jobs", "recent", "machines"):
+            for bad in (None, {"job": "b"}, "text"):
+                snap = self.agent(good, {key: bad}, {"machines": [{"name": "cloud"}]})
+                self.assertEqual((snap["jobs"], snap["recent"], snap["machines"], snap["note"]),
+                                 ([{"job": "a"}], [], [{"name": "cloud"}], "hi"))
+                self.assertEqual(len(snap["errors"]), 1)
+                self.assertIn(f"skipped bad {key}", snap["errors"][0])
+
+    def test_one_bad_entry_does_not_drop_the_good_ones(self):
+        now = int(time.time())
+        snap = self.agent({"jobs": [5, {"job": "a"}],
+                           "recent": [{"job": "b", "finished": None}, {"job": "c", "finished": now}, {"job": "old", "finished": 1}]})
+        self.assertEqual((snap["jobs"], snap["recent"]), ([{"job": "a"}], [{"job": "c", "finished": now}]))
+        self.assertEqual([e.rsplit(": ", 1)[1] for e in snap["errors"]], ["skipped bad jobs", "skipped bad recent"])
+
+    def test_a_source_adds_its_own_errors(self):
+        snap = self.agent({"jobs": None}, {"errors": None}, {"errors": ["disk full"]}, {"error": "no login"})
+        self.assertNotIn("error", snap)
+        self.assertEqual(len(snap["errors"]), 3)
+        self.assertEqual(snap["errors"][1], "disk full")
+        self.assertIn("no login", snap["errors"][2])
+
 
 class HubMerge(unittest.TestCase):
     def hub(self, snaps, machines):

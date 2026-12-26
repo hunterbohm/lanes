@@ -275,6 +275,16 @@ def run_source(command: str) -> dict:
     return extra
 
 
+def entries(said: dict, key: str) -> list:
+    """The entries of a list a source or an agent printed, without anything in it that isn't an object."""
+    listed = said.get(key)
+    return [e for e in listed if isinstance(e, dict)] if isinstance(listed, list) else []
+
+
+def is_number(value) -> bool:
+    return isinstance(value, (int, float))
+
+
 def mem_total_gib() -> float | None:
     if sys.platform == "darwin":
         out = run(["sysctl", "-n", "hw.memsize"], 5).strip()
@@ -501,9 +511,18 @@ def agent() -> dict:
         except (subprocess.TimeoutExpired, ValueError, OSError) as error:
             snap["errors"].append(f"source {command!r} failed: {type(error).__name__}")
             continue
-        snap["jobs"] += extra.pop("jobs", [])
-        snap["recent"] += [r for r in extra.pop("recent", []) if now - r.get("finished", 0) < RECENT_S]
-        snap["machines"] += extra.pop("machines", [])
+        jobs, machines = entries(extra, "jobs"), entries(extra, "machines")
+        recent = [r for r in entries(extra, "recent") if is_number(r.get("finished"))]
+        for key, good in (("jobs", jobs), ("recent", recent), ("machines", machines)):
+            if extra.pop(key, []) != good:
+                snap["errors"].append(f"source {command!r}: skipped bad {key}")
+        own = extra.pop("errors", None)
+        snap["errors"] += own if isinstance(own, list) else [str(own)] if own else []
+        if error := extra.pop("error", None):       # left in, it would mark the whole machine as failed
+            snap["errors"].append(f"source {command!r} failed: {error}")
+        snap["jobs"] += jobs
+        snap["recent"] += [r for r in recent if now - r["finished"] < RECENT_S]
+        snap["machines"] += machines
         snap.update(extra)          # anything else describes this machine: slots, note, ...
     return snap
 
