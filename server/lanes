@@ -1451,17 +1451,23 @@ class Hub:
         for m, snap in snaps:
             if "error" in snap:
                 continue
-            for job in snap.get("jobs", []):
-                target = job.get("machine") or m["name"]
-                machine(target)["jobs"].append({**job, "machine": target, "url": web_url(job.get("url"))})
-            history += [{**r, "machine": r.get("machine") or m["name"], "url": web_url(r.get("url"))}
-                        for r in snap.get("recent", []) if isinstance(r.get("finished"), (int, float))]
-            for extra in snap.get("machines", []):
-                if isinstance(extra, dict) and extra.get("name"):
-                    machine(extra["name"]).update({k: v for k, v in extra.items() if k not in ("jobs", "name", "ok")})
+            # An agent can be older or broken, and the merge below sorts: one odd value there would stop every machine.
+            for job in entries(snap, "jobs"):
+                target = str(job.get("machine") or m["name"])
+                since = job.get("since")
+                machine(target)["jobs"].append({**job, "machine": target, "url": web_url(job.get("url")),
+                                                "since": since if is_number(since) else None})
+            history += [{**r, "machine": str(r.get("machine") or m["name"]), "url": web_url(r.get("url")),
+                         "started": r.get("started") if is_number(r.get("started")) else None}
+                        for r in entries(snap, "recent") if is_number(r.get("finished"))]
+            for extra in entries(snap, "machines"):
+                if extra.get("name"):
+                    machine(str(extra["name"])).update({k: v for k, v in extra.items() if k not in ("jobs", "name", "ok")})
         machines += virtuals
         for machine in machines:
-            machine["jobs"].sort(key=lambda j: j.get("since") or 0)
+            if machine.get("gpus"):
+                machine["gpus"] = entries(machine, "gpus")
+            machine["jobs"].sort(key=lambda j: j["since"] or 0)
             hot = heat(machine)
             if hot:
                 machine["hot"] = hot

@@ -273,6 +273,23 @@ class HubMerge(unittest.TestCase):
         self.assertEqual(body["running"], 1)
         self.assertEqual(body["history"][0]["machine"], "a")
 
+    def test_odd_values_from_one_machine_do_not_stop_the_others(self):
+        good = {"jobs": [{"job": "a", "since": 5}], "recent": [{"job": "c", "finished": 7}]}
+        for odd in ({"jobs": [{"since": "2026-12-26"}, {"since": 5}]}, {"jobs": [{"machine": {"a": 1}}]}, {"jobs": [7]}, {"jobs": None},
+                    {"recent": [{"finished": "x"}]}, {"recent": [7]}, {"recent": None},
+                    {"machines": [{"name": ["x"]}]}, {"machines": None}, {"gpus": [7]}, {"gpus": 7}):
+            with self.subTest(odd):
+                body = self.hub({"a": good, "b": odd}, [{"name": "a"}, {"name": "b"}])
+                self.assertEqual([m["ok"] for m in body["machines"][:2]], [True, True])
+                self.assertEqual([j["job"] for j in body["machines"][0]["jobs"]], ["a"])
+                self.assertEqual([r["job"] for r in body["history"]], ["c"])
+
+    def test_one_odd_entry_does_not_drop_the_good_ones(self):
+        body = self.hub({"a": {"jobs": [{"job": "a", "since": "noon"}, 7, {"job": "b", "since": 5}],
+                               "recent": [{"job": "c", "started": "noon", "finished": 7}, 7, {"job": "d", "finished": "noon"}]}}, [{"name": "a"}])
+        self.assertEqual([(j["job"], j["since"]) for j in body["machines"][0]["jobs"]], [("a", None), ("b", 5)])
+        self.assertEqual([(r["job"], r["started"]) for r in body["history"]], [("c", None)])
+
     def test_the_hubs_own_broken_agent_shows_as_failed(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(lanes, "STATE_DIR", Path(folder)), \
                 mock.patch.object(lanes, "CONFIG_DIR", Path(folder)), mock.patch.object(lanes, "usage", return_value={"cpu": 5.0}):
