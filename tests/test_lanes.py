@@ -803,6 +803,19 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertIn("Keeps focus on autocomplete", summary)
         self.assertEqual(why, "Safari lost focus.")
 
+    def test_summary_keeps_the_underscore_in_a_name(self):
+        self.assertEqual(lanes.extract_pr_summary("## Summary\n- Rename `user_id` to _exactly_ `account_id` in __all__ files\n")[0],
+                         "Rename user_id to exactly account_id in all files")
+
+    def test_summary_joins_a_sentence_wrapped_over_lines(self):
+        for body, summary in (
+                ("## Summary\nKeeps the focus on the\nsuggestion list.\n\nAlso\nfaster.\n\nMore.\n", "Keeps the focus on the suggestion list. · Also faster."),
+                ("## Summary\n- Keeps the focus on\n  the list\n- Adds tests\n1. More\n", "Keeps the focus on the list · Adds tests"),
+                ("## Summary\n| a | b |\n|---|---|\n| 1 | 2 |\nAfter\n---\n> quoted\n> twice\n", "After · > quoted"),
+                ("Keeps the focus\non the\nlist.\n", "Keeps the focus on the list.")):
+            with self.subTest(body):
+                self.assertEqual(lanes.extract_pr_summary(body)[0], summary)
+
     def test_extract_pr_media_finds_videos_images_and_attachments(self):
         extract_pr_media = self.need("extract_pr_media")
         body = (
@@ -816,6 +829,15 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertEqual(len(items), 3)
         self.assertEqual([i["kind"] for i in items], ["video", "video", "image"])
         self.assertTrue(all(i["src"].startswith("/media?url=") for i in items))
+
+    def test_a_long_description_is_read_once(self):
+        for mark in ("<!--", "[", "![", "[a](", "![a](https://", "<", "<img ", "<video ", "_", "a\n"):
+            body = "a" + mark * (65000 // len(mark))
+            with self.subTest(mark):
+                started = time.process_time()
+                lanes.extract_pr_summary(body)
+                lanes.extract_pr_media(body, [], ["alice"])
+                self.assertLess(time.process_time() - started, 1)
 
     def test_summarize_ci_checks_counts_and_prioritizes_failures(self):
         summarize_ci_checks = self.need("summarize_ci_checks")
@@ -929,6 +951,158 @@ class PullRequestsAndMedia(unittest.TestCase):
         self.assertIn("Authorization", seen_headers[0][1])
         self.assertNotIn("Authorization", seen_headers[1][1])
         self.assertEqual(seen_headers[1][1].get("Range"), "bytes=0-3")
+
+    def pr(self, number, body="ok", **more):
+        return {"number": number, "title": f"PR {number}", "body": body, "repository": {"nameWithOwner": "alice/app"}, **more}
+
+    def poll(self, poller, *said, at=None):
+        """One pass of the poller with these answers from GitHub, one per page, and what the hub then serves."""
+        poller._token, poller._token_at = "tok", time.time() + 86400
+        answers = [io.BytesIO(json.dumps(s).encode()) if isinstance(s, dict) else s for s in said]
+        for answer in answers:
+            answer.headers = {}
+        with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=answers), mock.patch("sys.stderr"), \
+                mock.patch.object(lanes.time, "time", return_value=at or time.time()):
+            poller.refresh()
+        return json.loads(poller.body)
+
+    def answer(self, *nodes, **more):
+        return {"data": {"search": {"nodes": nodes, "pageInfo": {}}}, **more}
+
+    def test_an_error_in_place_of_the_list_keeps_the_last_one(self):
+        limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded. Please include the request ID 77."}]
+        for said in ({"errors": limited}, {"data": None, "errors": limited}, {"data": {"search": None}, "errors": limited},
+                     {"message": "API rate limit exceeded. Please wait."}, self.answer(None, None, errors=limited)):
+            with self.subTest(said):
+                poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+                self.assertEqual(self.poll(poller, said)["error"], "alice: API rate limit exceeded")
+                self.assertEqual(self.poll(poller, self.answer(self.pr(1), self.pr(2)))["total"], 2)
+                self.assertEqual(self.poll(poller, said)["total"], 2)
+
+    def test_an_error_about_one_pr_keeps_the_others(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        blocked = [{"type": "FORBIDDEN", "path": ["search", "nodes", 0], "message": "Resource protected by organization SAML enforcement."}]
+        body = self.poll(poller, self.answer(None, self.pr(2), self.pr(3), errors=blocked))
+        self.assertEqual(([pr["number"] for pr in body["prs"]], body["ok"], body["error"]),
+                         ([3, 2], False, "alice: some left out: Resource protected by organization SAML enforcement."))
+        self.assertEqual(self.poll(poller, self.answer(None, errors=blocked))["total"], 0)
+
+    def test_a_limit_on_the_second_page_keeps_the_last_list(self):
+        limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded."}]
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        first = self.answer(self.pr(1))
+        first["data"]["search"]["pageInfo"] = {"hasNextPage": True, "endCursor": "c"}
+        self.assertEqual(self.poll(poller, first, self.answer(self.pr(2)), at=1000)["total"], 2)
+        for said in (self.answer(None, None, errors=limited), {"errors": limited}):
+            body = self.poll(poller, first, said, at=2000)
+            self.assertEqual((body["total"], body["error"], body["updated"]), (2, "alice: API rate limit exceeded.", 1000))
+
+    def test_a_failed_poll_says_so_and_how_old_the_list_is(self):
+        def state(body):
+            self.assertEqual((poller.summary["updated"], poller.summary["error"]), (body["updated"], body["error"]))
+            return body["total"], body["ok"], body["error"], body["updated"]
+        poller = lanes.PullRequestPoller({"owners": ["alice", "bob"], "token_command": ""})
+        self.assertEqual(state(json.loads(poller.body)), (0, True, None, 0))
+        alice, bob = self.answer(self.pr(1)), self.answer(self.pr(2, repository={"nameWithOwner": "bob/app"}))
+        down = lambda: urllib.error.HTTPError("https://x", 502, "Bad Gateway", {}, None)
+        self.assertEqual(state(self.poll(poller, down(), down(), at=500)), (0, False, "alice: HTTP 502; bob: HTTP 502", 0))
+        self.assertEqual(state(self.poll(poller, alice, bob, at=1000)), (2, True, None, 1000))
+        self.assertEqual(state(self.poll(poller, alice, down(), at=2000)), (2, False, "bob: HTTP 502", 1000))
+        self.assertEqual(state(self.poll(poller, down(), OSError(), at=3000)), (2, False, "alice: HTTP 502; bob: OSError", 1000))
+        self.assertEqual(state(self.poll(poller, alice, bob, at=4000)), (2, True, None, 4000))
+
+    def test_max_prs_goes_up_to_200(self):
+        for asked, fetched in ((None, 120), (10, 40), (200, 200), (900, 200)):
+            poller = lanes.PullRequestPoller({"owners": ["alice"], "max_prs": asked, "token_command": ""})
+            poller._token, poller._token_at = "tok", time.time()
+            with mock.patch.object(poller, "_query_owner", return_value=[]) as query:
+                poller.refresh()
+            self.assertEqual(query.call_args.args[1], fetched)
+
+    def test_a_malformed_link_is_skipped(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        for link in ("https://[your-domain]/logo.png", "https://github.com:port/a/b.png", "https://github.com:99999/a/b.png"):
+            with self.subTest(link):
+                said = f"{link} ![logo]({link}) [logo]({link}) <img src='{link}'> https://github.com/alice/app/raw/main/ok.png"
+                prs = self.poll(poller, self.answer(self.pr(1), self.pr(2, said), self.pr(3, comments={"nodes": [{"body": said}]})))["prs"]
+                self.assertEqual([(pr["number"], [m["label"] for m in pr["media"]]) for pr in prs], [(3, ["ok"]), (2, ["ok"]), (1, [])])
+
+    def test_a_pr_that_cannot_be_read_does_not_drop_the_others(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        for odd in ({"commits": {"nodes": [{"commit": 5}]}}, {"comments": 5}):
+            with self.subTest(odd):
+                body = self.poll(poller, self.answer(self.pr(1), self.pr(2, **odd), self.pr(3)))
+                self.assertEqual(([pr["number"] for pr in body["prs"]], body["error"]), ([3, 1], "alice/app#2: AttributeError"))
+
+    def test_bots_are_the_authors_github_calls_bots(self):
+        self.assertIn("author { __typename login }", lanes.PR_GRAPHQL_QUERY)
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        authors = ({"__typename": "Bot", "login": "dependabot"}, {"__typename": "Bot", "login": "some-app"}, {"__typename": "User", "login": "alice"}, None)
+        self.assertEqual([poller.normalize_pr(self.pr(1, author=a))["is_bot"] for a in authors], [True, True, False, False])
+
+    def poller_with(self, links, open_media):
+        body = "\n".join(f"https://github.com/user-attachments/assets/{link}" for link in links)
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        poller._token, poller._token_at = "tok", time.time()
+        poller._query_owner = lambda *a: [{"number": 1, "body": body, "repository": {"nameWithOwner": "alice/app"}}]
+        poller.open_media_upstream = open_media
+        return poller
+
+    def test_new_attachments_are_looked_up_together(self):
+        together = threading.Barrier(4)
+
+        def open_media(url, range_header=None, head=False):
+            together.wait(2)            # one at a time, the first never gets past here
+            return 206, {"Content-Type": "image/png" if "still" in url else "video/mp4"}, None
+        poller = self.poller_with([f"still-{i}-abcdef" for i in range(2)] + [f"moving-{i}-abcdef" for i in range(2)], open_media)
+        with mock.patch("sys.stderr"):
+            poller.refresh()
+        pr, = json.loads(poller.body)["prs"]
+        self.assertEqual([m["kind"] for m in pr["media"]], ["video", "video", "image", "image"])
+
+    def test_a_refused_attachment_is_not_asked_about_every_pass(self):
+        asked = []
+
+        def open_media(url, range_header=None, head=False):
+            asked.append(url)
+            return next(code for word, code in said.items() if word in url), {"Content-Type": "text/plain"}, None
+        said = {"gone": 404, "hiccup": 502, "too-many": 429}
+        poller = self.poller_with(["gone-abcdef", "hiccup-abcdef", "too-many-abcdef"], open_media)
+        for _ in range(3):
+            poller.refresh()
+        self.assertEqual(sum("gone" in url for url in asked), 1)
+        for passing in ("hiccup", "too-many"):                                  # GitHub's own trouble, a rate limit: retried
+            self.assertGreaterEqual(sum(passing in url for url in asked), 3)
+        now = time.time()
+        with mock.patch.object(lanes.time, "time", return_value=now + 3600):
+            poller._token_at = now + 3600
+            poller.refresh()
+        self.assertEqual(sum("gone" in url for url in asked), 2)
+
+    def test_an_image_stays_an_image_when_github_does_not_answer(self):
+        link = "https://github.com/user-attachments/assets/shot-abcdef"
+        for body in (f"![Shot]({link})", f'<img alt="Shot" src="{link}">'):
+            for status in (404, 429, 502):
+                with self.subTest(body=body, status=status):
+                    poller = self.poller_with([], lambda *a, **k: (status, {}, None))
+                    poller._query_owner = lambda *a: [self.pr(1, body)]
+                    poller.refresh()
+                    pr, = json.loads(poller.body)["prs"]
+                    self.assertEqual([(m["kind"], m["label"]) for m in pr["media"]], [("image", "Shot")])
+
+    def test_an_attachment_is_asked_about_again_after_a_rate_limit(self):
+        answers = [(429, {}, None), (401, {}, None), (206, {"Content-Type": "image/png"}, None)]
+        poller = self.poller_with(["shot-abcdef"], lambda *a, **k: answers.pop(0) if len(answers) > 1 else answers[0])
+        for _ in range(3):
+            poller.refresh()
+        pr, = json.loads(poller.body)["prs"]
+        self.assertEqual([m["kind"] for m in pr["media"]], ["image"])
+
+    def test_the_agent_does_not_load_a_thread_pool(self):
+        """The agent starts every 5 seconds on every machine, and concurrent.futures brings in logging."""
+        code = "import runpy, sys; runpy.run_path(sys.argv[1]); print('logging' in sys.modules)"
+        out = subprocess.run([sys.executable, "-c", code, str(ROOT / "server" / "lanes")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "False", out.stderr)
 
     def test_server_serves_prs_and_media_with_sandbox_headers(self):
         self.need("PullRequestPoller")

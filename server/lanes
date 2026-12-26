@@ -57,6 +57,8 @@ ANSWER_S = SOURCE_S + 10         # and a machine this long to answer over SSH: a
 LIST_EVERY_S = 60               # how often `machines_command` is re-run
 STATE_MACHINE_EVERY_S = 300     # how often `/state-machine` is re-read from the queue service
 PR_REFRESH_DEFAULT_S = 45       # default GitHub PR poll interval
+PROBES_AT_ONCE = 16
+PROBE_AGAIN_S = 600             # an attachment GitHub doesn't find (deleted, or not ours to read) is asked about again after this
 MEDIA_MAX_BYTES = 100 * 1024 * 1024
 MEDIA_CHUNK_BYTES = 65536
 SAMPLE_EVERY_S = 30              # CPU, GPU and heat samples for the sparklines, kept 2 hours
@@ -768,10 +770,14 @@ def is_allowed_media_url(url: str, owners: list[str]) -> str | None:
     raw = url.strip()
     if not raw:
         return None
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:      # not an address, such as https://[your-domain]/logo.png
+        return None
     if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
         return None
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         return None
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
@@ -806,27 +812,50 @@ def sanitize_media_content_type(content_type: str | None) -> str:
     return ct
 
 
+def _without(text: str, start: str, end: str) -> str:
+    """`text` without its `start`...`end` parts, in one pass: a pattern rereads the rest for every `start` left open."""
+    kept, at = [], 0
+    while (a := text.find(start, at)) >= 0 and (b := text.find(end, a + len(start))) >= 0:
+        kept.append(text[at:a])
+        at = b + len(end)
+    return "".join(kept) + text[at:]
+
+
 def _clean_markdown_line(text: str) -> str:
-    s = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    s = text[:2000]      # 240 characters are shown at most
     s = re.sub(r"!\[([^\]]*)\]\([^)]+\)", "", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"https?://\S+", "", s)
-    s = re.sub(r"[`*_~]+", "", s)
+    s = re.sub(r"[`*~]+|(?<!\w)_+|_+(?!\w)", "", s)      # _emphasis_, but not the one in user_id
     s = re.sub(r"\s+", " ", s).strip(" -*•\t\r\n")
     return s
+
+
+def _paragraphs(lines: list[str]) -> list[str]:
+    """Paragraphs and list items as one line each: a sentence can be wrapped over several. Tables, rules and quotes stay
+    line by line."""
+    items: list[list[str]] = []
+    wrapped = False
+    for line in map(str.strip, lines):
+        alone = set(line) <= set("-:| ") or line.startswith(("|", ">"))
+        if wrapped and not alone and not re.match(r"([-*+•]|\d+[.)])\s", line):
+            items[-1].append(line)
+        else:
+            items.append([line])
+        wrapped = not alone
+    return [" ".join(item) for item in items]
 
 
 def extract_pr_summary(body: str) -> tuple[str, str]:
     """Pull a concise plain-English (summary, why) from a PR description."""
     if not isinstance(body, str) or not body.strip():
         return "", ""
-    cleaned = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-    cleaned = re.sub(r"```.*?```", "", cleaned, flags=re.S)
+    cleaned = _without(_without(body, "<!--", "-->"), "```", "```")
     sections: dict[str, list[str]] = {"_intro": []}
     current = "_intro"
     for line in cleaned.splitlines():
-        heading = re.match(r"^\s*#{1,4}\s+(.+?)\s*$", line)
+        heading = re.match(r"\s*#{1,4}\s+(.+)", line)
         if heading:
             current = heading.group(1).strip().lower()
             sections.setdefault(current, [])
@@ -836,7 +865,7 @@ def extract_pr_summary(body: str) -> tuple[str, str]:
     def pick_text(keys: tuple[str, ...]) -> str:
         for name, lines in sections.items():
             if any(k in name for k in keys):
-                items = [_clean_markdown_line(ln) for ln in lines]
+                items = [_clean_markdown_line(ln) for ln in _paragraphs(lines)]
                 items = [ln for ln in items if ln and not ln.startswith("|") and not set(ln) <= {"-", ":", "|", " "}]
                 if items:
                     joined = " · ".join(items[:2])
@@ -846,7 +875,7 @@ def extract_pr_summary(body: str) -> tuple[str, str]:
     summary = pick_text(("what changed", "summary", "changes", "overview", "what this does"))
     why = pick_text(("why", "motivation", "problem", "context", "background"))
     if not summary:
-        intro = [_clean_markdown_line(ln) for ln in sections.get("_intro", [])]
+        intro = [_clean_markdown_line(ln) for ln in _paragraphs(sections.get("_intro", []))]
         intro = [ln for ln in intro if ln and not ln.startswith("|") and not set(ln) <= {"-", ":", "|", " "}]
         if intro:
             joined = " ".join(intro[:2])
@@ -868,7 +897,10 @@ def _label_from_url(url: str, fallback: str) -> str:
 
 
 def _ext_kind(url: str) -> str | None:
-    lower = urllib.parse.urlsplit(url).path.lower()
+    try:
+        lower = urllib.parse.urlsplit(url).path.lower()
+    except ValueError:
+        return None
     if lower.endswith(VIDEO_EXTS):
         return "video"
     if lower.endswith(IMAGE_EXTS):
@@ -892,7 +924,9 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
             return
         kind = ext or hint_kind
         if kind is None and is_attachment:
-            kind = probe_kind(norm) if probe_kind else "video"
+            kind = probe_kind(norm) if probe_kind else None
+            if kind is None and norm in found:      # GitHub didn't say: keep what the description says, such as ![an image]
+                kind = found[norm]["kind"]
         if kind not in ("video", "image"):
             kind = "video" if is_attachment else "image"
         nice_label = label.strip()[:60] if label and label.strip() else _label_from_url(
@@ -917,17 +951,18 @@ def extract_pr_media(body: str, comments: list[dict], owners: list[str], probe_k
     for source, text in chunks:
         if not text:
             continue
-        for m in re.finditer(r"<(?:video|source)\b[^>]*?\bsrc=[\"']([^\"']+)[\"']", text, re.I):
+        # Each pattern stops at the next opening mark, so a long text with many left open is still read once.
+        for m in re.finditer(r"<(?:video|source)\b[^<>]*?\bsrc=[\"']([^\"']+)[\"']", text, re.I):
             add(m.group(1), "video", "", source)
-        for m in re.finditer(r"<img\b([^>]+)>", text, re.I):
+        for m in re.finditer(r"<img\b((?:[^<>]|<(?!img\b))+)>", text, re.I):
             attrs = m.group(1)
             src_m = re.search(r"\bsrc=[\"']([^\"']+)[\"']", attrs, re.I)
             alt_m = re.search(r"\balt=[\"']([^\"']*)[\"']", attrs, re.I)
             if src_m:
                 add(src_m.group(1), "image", alt_m.group(1) if alt_m else "", source)
-        for m in re.finditer(r"!\[([^\]]*)\]\((https://[^)\s]+)\)", text):
+        for m in re.finditer(r"!\[([^\[\]]*)\]\((https://[^()\s]+)\)", text):
             add(m.group(2), _ext_kind(m.group(2)) or "image", m.group(1), source)
-        for m in re.finditer(r"(?<!!)\[([^\]]+)\]\((https://[^)\s]+)\)", text):
+        for m in re.finditer(r"(?<!!)\[([^\[\]]+)\]\((https://[^()\s]+)\)", text):
             add(m.group(2), _ext_kind(m.group(2)), m.group(1), source)
         for m in re.finditer(r"https://[^\s\"'<>)\]]+", text):
             url = m.group(0)
@@ -1025,7 +1060,7 @@ query($q: String!, $first: Int!, $after: String) {
         mergeable
         reviewDecision
         body
-        author { login }
+        author { __typename login }
         repository { nameWithOwner }
         files(first: 8) { nodes { path additions deletions } }
         comments(last: 10) { nodes { body } }
@@ -1052,6 +1087,10 @@ query($q: String!, $first: Int!, $after: String) {
 """
 
 
+class GitHubError(Exception):
+    """GitHub answered, but with an error in place of the pull requests."""
+
+
 class PullRequestPoller:
     """Background GitHub GraphQL poller for open PRs + SSRF-safe media proxy for private proof videos/images."""
 
@@ -1067,13 +1106,16 @@ class PullRequestPoller:
         self._token_at = 0.0
         self._token_lock = threading.Lock()
         self._kind_cache: dict[str, str] = {}
+        self._refused: dict[str, float] = {}        # attachment -> when to ask about it again
         self._owner_cache: dict[str, list[dict]] = {}
+        self._good_at: dict[str, int] = {}          # owner -> when its list was last read
+        self._errors: list[str] = []                # what went wrong in this pass
         self.summary: dict | None = (
-            {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": int(time.time()), "error": None}
+            {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": None}
             if self.owners else None
         )
         self.body = json.dumps({
-            "configured": bool(self.owners), "ok": True, "error": None, "updated": int(time.time()),
+            "configured": bool(self.owners), "ok": True, "error": None, "updated": 0,       # 0: never read
             "owners": self.owners, "total": 0, "repos": [], "prs": [],
         }).encode()
 
@@ -1129,10 +1171,13 @@ class PullRequestPoller:
                 return 502, {"Content-Type": "text/plain"}, None
         return 502, {"Content-Type": "text/plain"}, None
 
-    def probe_media_kind(self, norm_url: str) -> str:
+    def probe_media_kind(self, norm_url: str) -> str | None:
+        """What GitHub says an attachment is, or None when it doesn't answer."""
         cached = self._kind_cache.get(norm_url)
         if cached:
             return cached
+        if time.time() < self._refused.get(norm_url, 0):
+            return None
         status, headers, resp = self.open_media_upstream(norm_url, range_header="bytes=0-0")
         if resp is not None:
             resp.close()
@@ -1145,7 +1190,31 @@ class PullRequestPoller:
             kind = "image" if ct.startswith("image/") else "video"
             self._kind_cache[norm_url] = kind
             return kind
-        return "video"
+        if status in (404, 410):            # not a rate limit (429 or 403) or an old token (401): those pass
+            self._refused[norm_url] = time.time() + PROBE_AGAIN_S
+        return None
+
+    def probe_new_media(self, nodes: list[dict]) -> None:
+        """Learn what every new attachment is, many at a time, before the PRs are read one by one. A link says neither
+        image nor video, and asking takes two requests: in turn, a hub's first 100 PRs took a minute to appear."""
+        links: dict[str, None] = {}
+        for node in nodes:
+            try:
+                extract_pr_media(str(node.get("body") or ""), ((node.get("comments") or {}).get("nodes")) or [], self.owners,
+                                 probe_kind=lambda url: links.setdefault(url) or "video")
+            except Exception:       # read_prs says which one and why
+                pass
+        todo = iter(list(links))
+
+        def probe() -> None:
+            for url in todo:
+                self.probe_media_kind(url)
+        # Not a ThreadPoolExecutor: loading it costs every agent pass 25 ms, and Ctrl-C would wait for all its work.
+        threads = [threading.Thread(target=probe, daemon=True) for _ in range(min(PROBES_AT_ONCE, len(links)))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
 
     def _query_owner_page(self, owner: str, limit: int, token: str, after: str | None = None) -> tuple[list[dict], str | None]:
         q = f"is:pr is:open user:{owner} sort:updated-desc"
@@ -1161,9 +1230,19 @@ class PullRequestPoller:
             if resp.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
             data = json.loads(raw.decode("utf-8", "replace"))
+        # A rate limit or a timeout is HTTP 200 too, with `errors` and no `search`. An error about one PR (such as an
+        # organization that wants a single sign-on) leaves a null in `nodes`, and the others are good.
         search = (data.get("data") or {}).get("search") or {}
         nodes = [n for n in (search.get("nodes") or [])
                  if isinstance(n, dict) and n.get("number") and (n.get("repository") or {}).get("nameWithOwner")]
+        errors = data.get("errors") or []
+        whole = [e for e in errors if (e.get("path") or [])[:2] != ["search", "nodes"]]
+        said = str((whole or errors or [data])[0].get("message") or "no pull requests in the answer").split(". ")[0][:160]
+        if not search or whole and not nodes:
+            raise GitHubError(said)
+        if errors and (note := f"{owner}: some left out: {said}") not in self._errors:
+            self._errors.append(note)
+            print(f"pr refresh {note}", file=sys.stderr, flush=True)
         page_info = search.get("pageInfo") or {}
         next_cursor = page_info.get("endCursor") if page_info.get("hasNextPage") else None
         return nodes, next_cursor
@@ -1183,8 +1262,8 @@ class PullRequestPoller:
     def normalize_pr(self, node: dict) -> dict:
         repo = node["repository"]["nameWithOwner"]
         number = int(node["number"])
-        author = ((node.get("author") or {}).get("login")) or "unknown"
-        is_bot = author.lower().endswith("[bot]") or author.lower() in ("dependabot", "renovate", "github-actions")
+        by = node.get("author") or {}
+        author = by.get("login") or "unknown"
         head_ref = str(node.get("headRefName") or "")
         is_release = head_ref.startswith(("merge-train/", "release/", "hotfix/"))
         body = str(node.get("body") or "")
@@ -1214,7 +1293,7 @@ class PullRequestPoller:
             "title": str(node.get("title") or ""),
             "url": web_url(node.get("url")),
             "author": author,
-            "is_bot": is_bot,
+            "is_bot": by.get("__typename") == "Bot",
             "is_draft": is_draft,
             "is_release": is_release,
             "head_ref": head_ref,
@@ -1236,6 +1315,18 @@ class PullRequestPoller:
             "has_video": any(m["kind"] == "video" for m in media),
         }
 
+    def read_prs(self, nodes: list[dict], errors: list[str]) -> list[dict]:
+        """The pull requests GitHub sent. One that can't be read becomes an error and doesn't take the others along."""
+        prs = []
+        for node in nodes:
+            try:
+                prs.append(self.normalize_pr(node))
+            except Exception as err:
+                pr = f"{node['repository']['nameWithOwner']}#{node['number']}"
+                errors.append(f"{pr}: {type(err).__name__}")
+                print(f"pr {pr} left out: {err!r}", file=sys.stderr, flush=True)
+        return prs
+
     def _is_excluded_repo(self, repo: str) -> bool:
         low = repo.lower()
         short = low.split("/", 1)[-1]
@@ -1248,25 +1339,28 @@ class PullRequestPoller:
         token = self.get_token()
         if not token:
             err = "GitHub token unavailable (check `gh auth status` or `token_env`)"
-            self.summary = {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": now, "error": err}
-            self.body = json.dumps({"configured": True, "ok": False, "error": err, "updated": now,
+            self.summary = {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": err}
+            self.body = json.dumps({"configured": True, "ok": False, "error": err, "updated": 0,
                                     "owners": self.owners, "total": 0, "repos": [], "prs": []}).encode()
             return
-        per_owner = min(120, max(40, self.max_prs))
+        per_owner = max(40, self.max_prs)
         seen: dict[str, dict] = {}
-        errors = []
+        errors = self._errors = []
         for owner in self.owners:
             try:
-                nodes = self._query_owner(owner, per_owner, token)
-                self._owner_cache[owner] = [
-                    self.normalize_pr(node) for node in nodes
-                    if not self._is_excluded_repo(node["repository"]["nameWithOwner"])
-                ]
+                nodes = [node for node in self._query_owner(owner, per_owner, token)
+                         if not self._is_excluded_repo(node["repository"]["nameWithOwner"])]
+                self.probe_new_media(nodes)
+                self._owner_cache[owner] = self.read_prs(nodes, errors)
+                self._good_at[owner] = now
             except urllib.error.HTTPError as err:
                 if err.code == 401:
                     token = self.get_token(force=True)
                 errors.append(f"{owner}: HTTP {err.code}")
                 print(f"pr refresh {owner} failed: HTTP {err.code}", file=sys.stderr, flush=True)
+            except GitHubError as err:
+                errors.append(f"{owner}: {err}")
+                print(f"pr refresh {owner} failed: {err}", file=sys.stderr, flush=True)
             except Exception as err:
                 errors.append(f"{owner}: {type(err).__name__}")
                 print(f"pr refresh {owner} failed: {err!r}", file=sys.stderr, flush=True)
@@ -1284,21 +1378,22 @@ class PullRequestPoller:
             if pr["merge_ready"]:
                 r["merge_ready"] += 1
         repos = sorted(by_repo.values(), key=lambda r: (-r["count"], r["name"].lower()))
-        err_msg = "; ".join(errors) if errors and not prs else None
+        err_msg = "; ".join(errors) or None
+        updated = min(self._good_at.values(), default=0)        # an owner that failed still shows its last list, so say how old
         self.summary = {
             "open": len(prs),
             "repos": len(repos),
             "with_proof": sum(1 for p in prs if p["has_proof"]),
             "failing": sum(1 for p in prs if p["ci"]["state"] == "failing"),
             "merge_ready": sum(1 for p in prs if p["merge_ready"]),
-            "updated": now,
+            "updated": updated,
             "error": err_msg,
         }
         self.body = json.dumps({
             "configured": True,
             "ok": err_msg is None,
             "error": err_msg,
-            "updated": now,
+            "updated": updated,
             "owners": self.owners,
             "total": len(prs),
             "repos": repos,
