@@ -1310,13 +1310,19 @@ class PullRequestPoller:
 
 
 def unpack(answer: bytes):
-    """What an agent sent over SSH, packed or not. A few packed KB can hold gigabytes, so it stops at 64 MB."""
-    if answer.startswith(b"\x1f\x8b"):
+    """What an agent sent over SSH, packed or not. A login greeting (an `echo` in .bashrc) can come before it. A few packed
+    KB can hold gigabytes, so it stops at 64 MB."""
+    start = answer.find(b"\x1f\x8b\x08")          # JSON never holds these bytes
+    if start >= 0:
         packed = zlib.decompressobj(wbits=31)
-        answer = packed.decompress(answer, 64 << 20)
+        answer = packed.decompress(answer[start:], 64 << 20)
         if not packed.eof:
             raise ValueError("cut off, or far too long")
-    return json.loads(answer)
+    try:
+        return json.loads(answer)
+    except ValueError:
+        last = answer.rstrip().rpartition(b"\n")[2]
+        return json.loads(last[last.index(b"{"):])
 
 
 class Hub:

@@ -445,6 +445,16 @@ class OverSSH(unittest.TestCase):
         with mock.patch.object(lanes.subprocess, "run", **run) as ssh:
             return lanes.Hub({"machines": []}).read({"name": "a", "ssh": "a-host"}), ssh.call_args
 
+    def test_a_login_greeting_before_the_answer_is_skipped(self):
+        answer = b'{"jobs": [{"job": "a"}]}\n'
+        for greeting in (b"", b"Welcome {you}\nto a-host 5\n", b"\x1b[0m"):
+            for sent in (answer, lanes.gzip.compress(answer)):
+                with self.subTest(greeting=greeting, sent=sent):
+                    said, _ = self.read(return_value=mock.Mock(stdout=greeting + sent, stderr=b"", returncode=0))
+                    self.assertEqual(said, {"jobs": [{"job": "a"}]})
+        said, _ = self.read(return_value=mock.Mock(stdout=b"Welcome to a-host 5\n", stderr=b"Traceback\nOSError: no disk\n", returncode=1))
+        self.assertEqual(said, {"error": "agent failed: OSError: no disk"})
+
     def test_a_slow_source_has_its_30_seconds(self):
         with mock.patch.object(lanes.subprocess, "Popen") as popen:
             popen.return_value.communicate.return_value = ("{}", None)
