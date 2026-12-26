@@ -898,8 +898,9 @@
     result: (r) => (r === 'success' ? icon('check', 'lead ok') : r === 'failure' ? icon('x', 'lead no') : icon('dash', 'lead na')),
   };
 
-  // One job among those of a list: many jobs link to the same page of their repository.
-  const jobKey = (list, j) => [list, j.machine, j.label, j.repo, j.job, j.since || j.started, j.url].join('|');
+  // One job among those of a list, the same before and after it starts. A link to the job itself says which one it is,
+  // but the jobs a runner reports all link to their repository's page.
+  const jobKey = (list, j) => (/\/job\/\d+/.test(j.url) ? [list, j.url] : [list, j.machine, j.label, j.repo, j.job, j.finished]).join('|');
 
   function jobLine(lead, j, where, when, tail = []) {
     return el(safe(j.url) ? 'a' : 'div', { class: 'jl', 'data-k': jobKey('job', j), href: safe(j.url), target: '_blank', rel: 'noopener noreferrer' },
@@ -938,7 +939,7 @@
 
   // Waiting in line: how long, and the queue's own words for why. `full` lets a long reason run onto more lines.
   function waitRows(queued, full) {
-    return queued.map((j) => jobLine(mark.waiting(), { repo: j.repo, job: j.job_name || 'job', url: j.url, since: j.queued_at, release: j.is_release },
+    return queued.map((j) => jobLine(mark.waiting(), { repo: j.repo, job: j.job_name || 'job', url: j.url, release: j.is_release },
       j.attempt > 1 ? `attempt ${j.attempt}` : '', j.waited_s != null ? waitFmt(j.waited_s) : '',
       [el('div', { class: `sub${full ? ' full' : ''}`, text: j.wait_reason || 'The queue has not said why yet.', title: j.wait_reason || null })]));
   }

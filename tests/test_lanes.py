@@ -1059,6 +1059,15 @@ class PullRequestsAndMedia(unittest.TestCase):
         for pr in json.loads(poller.body)["prs"]:
             self.assertEqual([(m["kind"], m["label"]) for m in pr["media"]], [("video", "Proof video"), *(("image", f"Shot {n}") for n in range(11))])
 
+    def test_an_attachment_in_two_prs_is_asked_about_once_a_pass(self):
+        asked = []
+        poller = self.poller_with([], lambda url, **more: (asked.append(url), (502, {}, None))[1])
+        comments = {"nodes": [{"body": f"https://github.com/user-attachments/assets/{i}-{n}-abcdef"} for i in range(3) for n in range(2)] * 2}
+        poller._query_owner = lambda *a: [self.pr(1, comments=comments), self.pr(2, comments=comments)]
+        poller.refresh()
+        self.assertEqual((len(asked), len(set(asked))), (6, 6))
+        self.assertEqual([len(pr["media"]) for pr in json.loads(poller.body)["prs"]], [6, 6])
+
     def test_max_prs_goes_up_to_200(self):
         for asked, fetched in ((None, 120), (10, 40), (200, 200), (900, 200)):
             poller = lanes.PullRequestPoller({"owners": ["alice"], "max_prs": asked, "token_command": ""})
