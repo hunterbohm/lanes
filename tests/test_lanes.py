@@ -983,7 +983,19 @@ class PullRequestsAndMedia(unittest.TestCase):
         poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
         blocked = [{"type": "FORBIDDEN", "path": ["search", "nodes", 0], "message": "Resource protected by organization SAML enforcement."}]
         body = self.poll(poller, self.answer(None, self.pr(2), self.pr(3), errors=blocked))
-        self.assertEqual(([pr["number"] for pr in body["prs"]], body["ok"], body["error"]), ([3, 2], True, None))
+        self.assertEqual(([pr["number"] for pr in body["prs"]], body["ok"], body["error"]),
+                         ([3, 2], False, "alice: some left out: Resource protected by organization SAML enforcement."))
+        self.assertEqual(self.poll(poller, self.answer(None, errors=blocked))["total"], 0)
+
+    def test_a_limit_on_the_second_page_keeps_the_last_list(self):
+        limited = [{"type": "RATE_LIMITED", "message": "API rate limit exceeded."}]
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        first = self.answer(self.pr(1))
+        first["data"]["search"]["pageInfo"] = {"hasNextPage": True, "endCursor": "c"}
+        self.assertEqual(self.poll(poller, first, self.answer(self.pr(2)), at=1000)["total"], 2)
+        for said in (self.answer(None, None, errors=limited), {"errors": limited}):
+            body = self.poll(poller, first, said, at=2000)
+            self.assertEqual((body["total"], body["error"], body["updated"]), (2, "alice: API rate limit exceeded.", 1000))
 
     def test_a_failed_poll_says_so_and_how_old_the_list_is(self):
         def state(body):

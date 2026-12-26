@@ -835,16 +835,16 @@ def _clean_markdown_line(text: str) -> str:
 def _paragraphs(lines: list[str]) -> list[str]:
     """Paragraphs and list items as one line each: a sentence can be wrapped over several. Tables, rules and quotes stay
     line by line."""
-    items: list[str] = []
+    items: list[list[str]] = []
     wrapped = False
     for line in map(str.strip, lines):
         alone = set(line) <= set("-:| ") or line.startswith(("|", ">"))
         if wrapped and not alone and not re.match(r"([-*+•]|\d+[.)])\s", line):
-            items[-1] += " " + line
+            items[-1].append(line)
         else:
-            items.append(line)
+            items.append([line])
         wrapped = not alone
-    return items
+    return [" ".join(item) for item in items]
 
 
 def extract_pr_summary(body: str) -> tuple[str, str]:
@@ -1109,6 +1109,7 @@ class PullRequestPoller:
         self._refused: dict[str, float] = {}        # attachment -> when to ask about it again
         self._owner_cache: dict[str, list[dict]] = {}
         self._good_at: dict[str, int] = {}          # owner -> when its list was last read
+        self._errors: list[str] = []                # what went wrong in this pass
         self.summary: dict | None = (
             {"open": 0, "repos": 0, "with_proof": 0, "failing": 0, "merge_ready": 0, "updated": 0, "error": None}
             if self.owners else None
@@ -1235,11 +1236,13 @@ class PullRequestPoller:
         nodes = [n for n in (search.get("nodes") or [])
                  if isinstance(n, dict) and n.get("number") and (n.get("repository") or {}).get("nameWithOwner")]
         errors = data.get("errors") or []
-        if not search or errors and not nodes and not after:
-            said = (errors or [data])[0].get("message") or "no pull requests in the answer"
-            raise GitHubError(said.split(". ")[0][:160])
-        if errors:
-            print(f"pr refresh {owner}: some left out: {errors[0]}", file=sys.stderr, flush=True)
+        whole = [e for e in errors if (e.get("path") or [])[:2] != ["search", "nodes"]]
+        said = str((whole or errors or [data])[0].get("message") or "no pull requests in the answer").split(". ")[0][:160]
+        if not search or whole and not nodes:
+            raise GitHubError(said)
+        if errors and (note := f"{owner}: some left out: {said}") not in self._errors:
+            self._errors.append(note)
+            print(f"pr refresh {note}", file=sys.stderr, flush=True)
         page_info = search.get("pageInfo") or {}
         next_cursor = page_info.get("endCursor") if page_info.get("hasNextPage") else None
         return nodes, next_cursor
@@ -1342,7 +1345,7 @@ class PullRequestPoller:
             return
         per_owner = max(40, self.max_prs)
         seen: dict[str, dict] = {}
-        errors = []
+        errors = self._errors = []
         for owner in self.owners:
             try:
                 nodes = [node for node in self._query_owner(owner, per_owner, token)
