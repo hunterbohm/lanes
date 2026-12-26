@@ -1139,10 +1139,14 @@ class PullRequestPoller:
         req = urllib.request.Request(
             "https://api.github.com/graphql",
             data=payload,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": f"lanes/{VERSION}"},
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept-Encoding": "gzip",
+                     "User-Agent": f"lanes/{VERSION}"},
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+        with urllib.request.urlopen(req, timeout=20) as resp:        # urllib neither asks for gzip nor unpacks it
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            data = json.loads(raw.decode("utf-8", "replace"))
         search = (data.get("data") or {}).get("search") or {}
         nodes = [n for n in (search.get("nodes") or [])
                  if isinstance(n, dict) and n.get("number") and (n.get("repository") or {}).get("nameWithOwner")]

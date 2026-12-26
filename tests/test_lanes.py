@@ -1,6 +1,7 @@
 """Tests for server/lanes. Run: python -m unittest discover -s tests"""
 import gzip
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -680,6 +681,22 @@ class PullRequestsAndMedia(unittest.TestCase):
             nodes = poller._query_owner("alice", 15, "tok")
         self.assertEqual(len(nodes), 15)
         self.assertEqual(calls, [("alice", 10, None), ("alice", 5, "cursor-1")])
+
+    def test_github_answers_travel_packed(self):
+        poller = lanes.PullRequestPoller({"owners": ["alice"], "token_command": ""})
+        node = {"number": 1, "body": "é" * 50, "repository": {"nameWithOwner": "alice/a"}}
+        said = json.dumps({"data": {"search": {"nodes": [node], "pageInfo": {"hasNextPage": True, "endCursor": "c"}}}}).encode()
+        for packed in (True, False):
+            asked = []
+
+            def github(req, timeout=20):
+                asked.append(req.get_header("Accept-encoding"))
+                reply = io.BytesIO(gzip.compress(said) if packed else said)
+                reply.headers = {"Content-Encoding": "gzip"} if packed else {}
+                return reply
+            with mock.patch.object(lanes.urllib.request, "urlopen", side_effect=github):
+                self.assertEqual(poller._query_owner_page("alice", 10, "tok"), ([node], "c"))
+            self.assertEqual(asked, ["gzip"])
 
     def test_exclude_repos_filters_matching_patterns(self):
         PullRequestPoller = self.need("PullRequestPoller")
