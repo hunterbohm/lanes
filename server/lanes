@@ -228,7 +228,25 @@ def systemd_runners(now: float) -> list:
     return [(unit.removeprefix("actions.runner.").removesuffix(".service"), folders[unit], lines[unit]) for unit in units]
 
 
-def launchd_runners() -> list:
+def log_end(log, now: float) -> list:
+    """The lines at the end of a runner's log that still matter: back to a job that finished more than 6 hours ago. A
+    runner takes one job at a time, so nothing before that line can belong to a job shown now. The file holds months
+    of jobs, and it is read every 5 seconds."""
+    old = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(now - RECENT_S))
+    size = log.seek(0, os.SEEK_END)
+    for length in (2**14, 2**17, 2**21):
+        log.seek(max(0, size - length))
+        lines = log.read(length).decode("utf-8", "replace").splitlines()
+        for i in range(len(lines) - 1, -1, -1):
+            match = LOG_LINE.search(lines[i].rstrip())
+            if match and match[3] and match[1] <= old:
+                return lines[i:]
+        if length >= size:
+            break
+    return lines
+
+
+def launchd_runners(now: float) -> list:
     """(name, folder, log lines) for GitHub runners installed as launchd services (`svc.sh install` on macOS). Each
     plist names the runner's folder and the file its output goes to."""
     found = []
@@ -243,9 +261,7 @@ def launchd_runners() -> list:
         lines = []
         try:
             with open(info.get("StandardOutPath", ""), "rb") as log:      # the file only grows; its end is enough
-                log.seek(0, os.SEEK_END)
-                log.seek(max(0, log.tell() - 2**21))
-                lines = log.read().decode("utf-8", "replace").splitlines()
+                lines = log_end(log, now)
         except OSError:
             pass
         found.append((plist.stem.removeprefix("actions.runner."), folder, lines))
@@ -254,7 +270,7 @@ def launchd_runners() -> list:
 
 def runner_services(now: float) -> tuple:
     """Jobs from GitHub runners installed as services."""
-    found = launchd_runners() if sys.platform == "darwin" else systemd_runners(now)
+    found = launchd_runners(now) if sys.platform == "darwin" else systemd_runners(now)
     # Only when a log ends on 'Running job': listing every process is the dearest part of this.
     workers = functools.cache(lambda: [line for line in run(["ps", "axww", "-o", "command="]).splitlines() if "Runner.Worker" in line])
     jobs, recent = [], []

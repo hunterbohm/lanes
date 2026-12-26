@@ -5,6 +5,7 @@ import io
 import importlib.util
 import json
 import os
+import plistlib
 import re
 import shutil
 import socket
@@ -207,6 +208,51 @@ class SystemdJournal(unittest.TestCase):
         state.write_text(json.dumps({**json.loads(state.read_text()), "since": self.NOW + 7 * 3600}))
         self.assertEqual(self.read(7 * 3600), ([], 0))
         self.assertEqual([line[22:] for line in json.loads(state.read_text())["lines"][self.units[0]]], ["Running job: lint"])
+
+
+class LaunchdLog(unittest.TestCase):
+    """On macOS a runner's log is a file that only grows. Its end is read; months of older jobs are not."""
+    NOW = lanes.stamp("2026-11-08 12:00:00Z")
+
+    def read(self, lines):
+        """runner_services() for one runner with this log, and how many lines it had to parse."""
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        folder, log = Path(home.name, "runner"), Path(home.name, "out.log")
+        folder.mkdir()
+        log.write_text("\n".join(lines) + "\n")
+        agents = Path(home.name, "Library/LaunchAgents")
+        agents.mkdir(parents=True)
+        (agents / "actions.runner.o-r.mac.plist").write_bytes(plistlib.dumps(
+            {"WorkingDirectory": str(folder), "StandardOutPath": str(log)}))
+        parsed = []
+        stamp = lanes.stamp
+        with mock.patch.object(lanes.Path, "home", return_value=Path(home.name)), \
+                mock.patch.object(lanes.sys, "platform", "darwin"), \
+                mock.patch.object(lanes, "run", return_value=f"{folder}/bin/Runner.Worker spawnclient\n"), \
+                mock.patch.object(lanes, "stamp", side_effect=lambda text: parsed.append(text) or stamp(text)):
+            return lanes.runner_services(self.NOW), len(parsed)
+
+    def job(self, start_ago, end_ago, name="build"):
+        said = [f"{self.at(start_ago)}: Running job: {name}"]
+        return said if end_ago is None else [*said, f"{self.at(end_ago)}: Job {name} completed with result: Succeeded"]
+
+    def at(self, ago):
+        return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(self.NOW - ago))
+
+    def test_months_of_old_jobs_are_not_parsed(self):
+        old = [line for i in range(20000, 0, -1) for line in self.job(6 * 3600 + i * 300, 6 * 3600 + i * 300 - 200)]
+        (jobs, recent), parsed = self.read([*old, *self.job(7200, 7000), *self.job(60, None, "lint")])
+        self.assertEqual([(r["job"], r["finished"] - r["started"]) for r in recent], [("build", 200)])
+        self.assertEqual([j["job"] for j in jobs], ["lint"])
+        self.assertLess(parsed, 10)
+
+    def test_a_long_job_keeps_its_start(self):
+        idle = ["x" * 80] * 5000             # more than one read's worth of other output in between
+        (jobs, recent), _ = self.read([*self.job(90000, 89000), *self.job(80000, None)[:1], *idle, *self.job(80000, 60)[1:]])
+        self.assertEqual([(r["started"], r["finished"]) for r in recent], [(self.NOW - 80000, self.NOW - 60)])
+        (jobs, _), _ = self.read([*self.job(90000, 89000), *self.job(80000, None), *idle])
+        self.assertEqual([j["since"] for j in jobs], [self.NOW - 80000])
 
 
 class Links(unittest.TestCase):
