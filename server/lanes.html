@@ -118,8 +118,11 @@
   #tip b { font-weight: 600; }
   .problem { padding: 28px 4px; text-align: center; color: var(--ink-2); line-height: 1.5; }
   .problem b { display: block; color: var(--ink); font-size: 13px; margin-bottom: 4px; }
-  @keyframes breathe { 0%, 100% { opacity: .3; } 50% { opacity: .85; } }
-  .live { animation: breathe 2.4s ease-in-out infinite; }
+  /* Pulses play once. An endless one has the browser draw some 40 frames a second for as long as the page is open, and
+     under the blurred header each frame is dear. The panel and the CI view are rebuilt every 5 seconds, so there it
+     pulses with each new reading. */
+  @keyframes breathe { 50% { opacity: .3; } }
+  .live { animation: breathe 2.4s ease-in-out; }
   .ic { display: inline-block; flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
   .bad-t { color: var(--bad-ink); font-weight: 600; }
 
@@ -128,7 +131,7 @@
   .lamp { position: relative; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
   .lamp.warn { background: var(--warn); }
   .lamp.bad { background: var(--bad); }
-  .lamp.on::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: inherit; animation: ping 2.4s cubic-bezier(0, 0, .2, 1) infinite; }
+  .lamp.on::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: inherit; animation: ping 2.4s cubic-bezier(0, 0, .2, 1); }
   @keyframes ping { from { transform: scale(1); opacity: .5; } 70%, to { transform: scale(2.8); opacity: 0; } }
   html.stale .lamp { background: var(--bad); }
   html.stale .lamp::after { display: none; }
