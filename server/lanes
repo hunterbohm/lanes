@@ -1565,8 +1565,11 @@ def zipped(body: bytes) -> bytes:
 
 def serve(source, host: str, port: int, names: list | None = None, prs_source=None, media_handler=None) -> None:
     # Answer only requests addressed to this server by a name it expects. A web page that points its own domain at
-    # 127.0.0.1 (DNS rebinding) sends its domain as Host, and gets nothing.
-    allowed = {f"{name}:{port}" for name in ["127.0.0.1", "localhost", "[::1]", host, *(names or [])]}
+    # 127.0.0.1 (DNS rebinding) sends its domain as Host, and gets nothing. The server's own addresses need its port:
+    # every direct request has it, and another port means something forwards here that nobody set up in hub.toml. A name
+    # in `hosts` counts with any port or none: an HTTPS proxy or a tunnel has a port of its own.
+    own = {f"{name}:{port}" for name in ["127.0.0.1", "localhost", "[::1]", host]}
+    listed = {str(name).lower() for name in names or [] if name}
     empty_prs = json.dumps({"configured": False, "ok": True, "error": None, "updated": 0, "owners": [], "total": 0,
                             "repos": [], "prs": []}).encode()
 
@@ -1633,7 +1636,8 @@ def serve(source, host: str, port: int, names: list | None = None, prs_source=No
             self.do_GET(head=True)
 
         def do_GET(self, head: bool = False) -> None:
-            if self.headers.get("Host", "") not in allowed:
+            asked = self.headers.get("Host", "")
+            if asked not in own and re.sub(r":\d+$", "", asked).lower() not in listed:
                 self.reply(403, b"unexpected Host header; add the name you use to `hosts` in hub.toml", "text/plain", head)
                 return
             parsed = urllib.parse.urlsplit(self.path)

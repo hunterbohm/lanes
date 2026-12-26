@@ -486,6 +486,34 @@ class Server(unittest.TestCase):
             urllib.request.urlopen(rebound)
         self.assertEqual(caught.exception.code, 403)
 
+    def test_listed_hosts_match_any_port_and_nothing_else_does(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with mock.patch("sys.stdout"):
+            threading.Thread(target=lanes.serve, args=(lambda: b"{}", "127.0.0.1", port, ["Hub.example", "", "192.0.2.7"]), daemon=True).start()
+            for _ in range(50):
+                try:
+                    socket.create_connection(("127.0.0.1", port), 0.1).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+
+        def answer(name):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/status.json", headers={"Host": name})) as said:
+                    return said.status
+            except urllib.error.HTTPError as error:
+                error.close()
+                return error.code
+        for name in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}", f"hub.example:{port}", "hub.example", "hub.example:443",
+                     "HUB.example", "192.0.2.7:9000"):
+            self.assertEqual(answer(name), 200, name)
+        for name in ("", f":{port}", "127.0.0.1", "localhost", f"localhost:{port + 1}", f"127.0.0.1:{port + 1}", f"evil.example:{port}", "evil.example",
+                     f"hub.example.evil.example:{port}", "hub.example:443.evil.example", "xhub.example", "hub.example:443:443", "hub.example:x",
+                     "192.0.2.70"):
+            self.assertEqual(answer(name), 403, name)
+
 
     def test_a_large_reply_is_packed_for_clients_that_ask(self):
         with socket.socket() as probe:
