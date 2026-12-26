@@ -1310,6 +1310,7 @@ class Hub:
         self.prs = prs
         self.listed_at = 0.0
         self.snaps: dict = {}
+        self.plain: set = set()             # machines whose packed answer didn't arrive whole
         self.queue_snap: dict | None = None
         # Served until the first pass finishes (a second or two; SSH can take longer).
         self.body = json.dumps({"version": VERSION, "updated": int(time.time()), "running": 0, "starting": 0,
@@ -1324,7 +1325,7 @@ class Hub:
         if not machine.get("ssh"):
             return agent()
         # An agent from before --gzip ignores it and sends plain JSON.
-        command = machine.get("command", "~/.local/bin/lanes agent --gzip")
+        command = machine.get("command", "~/.local/bin/lanes agent" + ("" if machine["name"] in self.plain else " --gzip"))
         ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
                "-o", "ControlPath=~/.ssh/lanes-%C", "-o", "ControlPersist=300", *shlex.split(machine.get("ssh_options", "")),
                "--", machine["ssh"], command]
@@ -1337,6 +1338,10 @@ class Hub:
         try:
             snap = json.loads(gzip.decompress(out.stdout) if out.stdout.startswith(b"\x1f\x8b") else out.stdout)
         except (ValueError, OSError, EOFError, zlib.error):
+            # A forced terminal garbles a packed answer, and a key may allow only the old command: ask the other way next
+            # time. 255 is ssh's own failure, such as a machine that is off.
+            if out.returncode != 255:
+                self.plain ^= {machine["name"]}
             reason = (out.stderr.decode("utf-8", "replace").strip().splitlines() or ["no output"])[-1][:160]
             return {"error": f"agent failed: {reason}"}
         return snap if isinstance(snap, dict) else {"error": "agent sent something other than a JSON object"}

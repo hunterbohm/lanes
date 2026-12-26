@@ -310,6 +310,20 @@ class AgentOverSsh(unittest.TestCase):
         for broken in (b"", gzip.compress(said)[:20], b"\x1f\x8bnonsense"):
             self.assertEqual(self.read(broken, b"bash: lanes: not found\n")[0], {"error": "agent failed: bash: lanes: not found"})
 
+    def test_a_machine_that_cannot_send_a_packed_answer_is_asked_for_plain_json(self):
+        def ssh(args, **kwargs):
+            asked.append(args[-1].endswith("--gzip"))
+            if off:
+                return mock.Mock(stdout=b"", stderr=b"timed out", returncode=255)
+            packed = gzip.compress(b'{"load": 1.5}').replace(b"\x00", b"^@")          # what a forced terminal does to it
+            return mock.Mock(stdout=packed if asked[-1] else b'{"load": 1.5}\r\n', stderr=b"", returncode=0)
+        asked, off, hub = [], True, lanes.Hub({"machines": []})
+        with mock.patch.object(lanes.subprocess, "run", side_effect=ssh):
+            for off in (True, True, False, False, True, False):
+                snap = hub.read({"name": "m", "ssh": "m"})
+        self.assertEqual(asked, [True, True, True, False, False, False])
+        self.assertEqual(snap, {"load": 1.5})
+
     def test_the_agent_packs_only_when_asked(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "XDG_STATE_HOME": tmp, "XDG_CONFIG_HOME": tmp}
