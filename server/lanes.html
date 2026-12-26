@@ -694,17 +694,21 @@
   };
 
   // ---- 6 hours as stacked columns: jobs running at once per machine, averaged over each 10 minutes
+  // One look a minute: each job is counted into the minutes it covers. Asking every job about every minute, for every
+  // machine, took longer than drawing the rest of the page.
+  function atOnce(machines, jobs, t0, columns) {
+    const looks = columns * 10, count = machines.map(() => new Array(looks).fill(0));
+    for (const j of jobs) {
+      const from = Math.max(0, Math.ceil((j.s - t0) / 60)), to = Math.min(looks, Math.ceil((j.e - t0) / 60));
+      machines.forEach((m, mi) => { if (m === j.machine) for (let i = from; i < to; i++) count[mi][i] += 1; });
+    }
+    return Array.from({ length: columns }, (_, b) => count.map((of) => of.slice(b * 10, b * 10 + 10).reduce((sum, c) => sum + c / 10, 0)));
+  }
+
   function concurrency(now, all) {
     const W = width(), H = 84, top = 16, bottom = 16;
     const span = 6 * 3600, bucket = 600, t0 = now - span, n = span / bucket;
-    const cols = [];
-    for (let b = 0; b < n; b++) {
-      const a = t0 + b * bucket, per = names.map(() => 0);
-      for (let t = a; t < a + bucket; t += 60) {
-        names.forEach((m, mi) => { per[mi] += all.filter((j) => j.machine === m && j.s <= t && j.e > t).length / 10; });
-      }
-      cols.push({ a, per });
-    }
+    const cols = atOnce(names, all, t0, n).map((per, b) => ({ a: t0 + b * bucket, per }));
     const peak = Math.max(4, Math.ceil(Math.max(...cols.map((c) => c.per.reduce((x, y) => x + y, 0)))));
     const slot = W / n, colW = Math.max(3, Math.min(24, slot - 2));
     const y = (v) => top + (H - top - bottom) * (1 - v / peak);
@@ -1646,7 +1650,7 @@
 
   function applyPrs(data) {
     prs = data;
-    prsSig = JSON.stringify([data.configured, data.error, data.prs]);
+    prsSig = JSON.stringify([data.configured, data.error, data.prs, !data.updated]);
     pendingPrs = null;
     ui.pending.hidden = true;
     const list = data.prs || [];
@@ -1670,8 +1674,9 @@
     ui.prNote.hidden = !(prs.configured && prs.error);
     ui.prNote.textContent = prs.error ? `GitHub: ${prs.error}` : '';
     if (!has) {
-      scopeCount = prs.configured ? 0 : null;
-      ui.prBlank.replaceChildren(prs.configured
+      const unread = prs.configured && !prs.updated;            // the hub has not read GitHub yet
+      scopeCount = prs.configured && !unread ? 0 : null;
+      ui.prBlank.replaceChildren(unread ? el('div', { class: 'problem', text: 'Loading pull requests…' }) : prs.configured
         ? el('div', { class: 'card emptycard' }, el('h2', { text: 'No open pull requests' }),
             el('p', { text: (prs.owners || []).length ? `Nothing is open across ${prs.owners.join(', ')} right now.` : 'Nothing is open right now.' }))
         : prSetupCard());
@@ -1803,7 +1808,7 @@
     } finally {
       ui.refresh.classList.remove('busy');
     }
-    if (prs && JSON.stringify([data.configured, data.error, data.prs]) === prsSig) {      // nothing new: only the clock moved
+    if (prs && JSON.stringify([data.configured, data.error, data.prs, !data.updated]) === prsSig) {      // nothing new: only the clock moved
       prs.updated = data.updated;
       pendingPrs = null;
       ui.pending.hidden = true;
@@ -2135,10 +2140,11 @@
   }
 
   function renderFlow() {
-    const view = ui.views.flow, q = status ? status.queue : null;
+    const view = ui.views.flow, q = status ? status.queue : null, now = Date.now() / 1000;
+    const jobs = q ? [...(q.queued || []), ...(q.running || []), ...(q.recent || [])] : [];
     const sig = JSON.stringify([innerWidth, smSel, q && [q.ok, q.error, q.counts, q.state_machine,
-      (q.workers || []).map((w) => [w.worker_id, w.online, w.lanes, w.free_cpus, w.max_cpus, w.running_jobs, w.max_concurrent, w.paused_reason, w.draining, w.primary_local, w.boat_day_left]),
-      [...(q.queued || []), ...(q.running || []), ...(q.recent || [])].map((j) => [j.job_id, j.state, j.is_release, j.claimed_by])]]);
+      (q.workers || []).map((w) => [w.worker_id, w.online, w.lanes, w.free_cpus, w.max_cpus, w.running_jobs, w.max_concurrent, w.paused_reason, w.draining, w.primary_local, w.boat_day_left, w.boat_hour_left]),
+      jobs.map((j) => [j.job_id, j.state, j.is_release]), jobs.filter((j) => j.state === smSel).map((j) => jobRow(j, now).textContent)]]);     // the listed rows, timers included
     if (sig === flowSig) return;
     const workers = q ? q.workers || [] : null, online = workers ? workers.filter((w) => w.online) : [];
     const fast = online.filter((w) => hasLane(w, 'fast'));
@@ -2229,7 +2235,8 @@
     try {
       const response = await fetch('status.json', { cache: 'no-store' });
       if (!response.ok) throw new Error(response.status);
-      status = await response.json();
+      const said = await response.json();
+      if (said.machines.length) status = said;      // none: the hub just started and has not looked at them yet
       problem = null;
     } catch {
       problem = "Can't reach the Lanes hub";

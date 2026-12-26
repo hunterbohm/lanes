@@ -3,7 +3,10 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -509,6 +512,37 @@ class PullRequestsAndMedia(unittest.TestCase):
             self.assertEqual(resp.headers.get("Content-Type"), "application/octet-stream")
             self.assertEqual(resp.headers.get("Content-Security-Policy"), "sandbox")
             self.assertEqual(resp.read(), b"<html>not-trusted</html>")
+
+
+@unittest.skipUnless(shutil.which("node") or os.environ.get("CI"), "needs node")       # CI must have it
+class JobsAtOnceChart(unittest.TestCase):
+    """The page redraws every 5 seconds, so the 6-hour chart must not ask every job about every minute."""
+
+    def test_it_counts_like_a_look_every_minute_and_reads_each_job_once(self):
+        script = (ROOT / "server" / "lanes.html").read_text()
+        found = re.search(r"^  function atOnce\(.*?^  }$", script, re.S | re.M)
+        self.assertIsNotNone(found, "the chart has no atOnce()")
+        out = subprocess.run(["node", "-e", found[0] + """
+            const machines = ['a', 'b', 'c'], t0 = 1767225600.437, columns = 36, jobs = [];
+            let reads = 0, seed = 7;
+            const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+            for (let i = 0; i < 2000; i++) {
+              const s = Math.floor(t0 - 900 + rnd() * 23400) + (i % 5 ? 0 : 0.437), e = s + Math.floor(rnd() * 1500);
+              const machine = ['a', 'b', 'c', 'gone'][i % 4];
+              jobs.push({ machine, e, get s() { reads += 1; return s; } });
+            }
+            const got = atOnce(machines, jobs, t0, columns), looked = reads;
+            const want = Array.from({ length: columns }, (_, b) => machines.map((m) => {
+              let per = 0;
+              for (let t = t0 + b * 600; t < t0 + b * 600 + 600; t += 60) per += jobs.filter((j) => j.machine === m && j.s <= t && j.e > t).length / 10;
+              return per;
+            }));
+            console.log(JSON.stringify({ same: JSON.stringify(got) === JSON.stringify(want), looked, busy: Math.max(...got.flat()) }));
+            """], capture_output=True, text=True, timeout=30)
+        said = json.loads(out.stdout or "{}")
+        self.assertTrue(said.get("same"), out.stderr)
+        self.assertGreater(said["busy"], 5)
+        self.assertEqual(said["looked"], 2000)
 
 
 if __name__ == "__main__":
